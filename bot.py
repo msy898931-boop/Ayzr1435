@@ -313,8 +313,11 @@ WATCH_POINTS_PATH = DATA / "watch_points.json"
 
 
 def _watch_points_default() -> tuple[tuple[float, str], ...]:
-    return _parse_watch_points(
-        os.environ.get("DESK_WATCH_POINTS", "3770:R,3780:R,3757:S") or "")
+    """No seed. A hard-coded default is a set of points the owner never set,
+    and they came back every time his own list was emptied -- the levels 3770/
+    3780/3757 were frozen from a 4,100 tape and alerted on a 3,650 one. The
+    points are his to name; with none named there is nothing to watch."""
+    return _parse_watch_points(os.environ.get("DESK_WATCH_POINTS", "") or "")
 
 
 def load_watch_points() -> tuple[tuple[float, str], ...]:
@@ -417,13 +420,16 @@ def load_plans() -> tuple[dict, ...]:
     Saved to disk so a plan the owner adds in the chat survives a restart, and
     carried in the pinned backup so it survives a Render container too -- the
     same durability rule the watch points already follow.
+
+    A file that EXISTS wins even when it holds an empty list: that is the owner
+    deleting his scenarios, and falling through to `DESK_PLANS` would resurrect
+    the ones he just removed (Render keeps that env var, so it outlived every
+    delete he made).
     """
     try:
         d = json.loads(PLANS_PATH.read_text(encoding="utf-8"))
         if isinstance(d, dict) and isinstance(d.get("plans"), list):
-            got = _parse_plans(json.dumps(d["plans"]))
-            if got:
-                return got
+            return _parse_plans(json.dumps(d["plans"]))
     except (ValueError, OSError):
         pass
     return _parse_plans(os.environ.get("DESK_PLANS", "") or "")
@@ -7242,13 +7248,12 @@ def restore_journal(tg: Telegram) -> int:
     if isinstance(sticky, dict) and not STICKY_PATH.exists():
         _sticky_save(sticky)
     armed = blob.get("plans")
-    if isinstance(armed, list) and armed and not PLANS_PATH.exists():
+    if isinstance(armed, list) and not PLANS_PATH.exists():
         got = _parse_plans(json.dumps(armed))
-        if got:
-            save_plans(got)
-            globals()["PLANS"] = load_plans()
+        save_plans(got)
+        globals()["PLANS"] = load_plans()
     wp = blob.get("watch_points")
-    if isinstance(wp, list) and wp and not WATCH_POINTS_PATH.exists():
+    if isinstance(wp, list) and not WATCH_POINTS_PATH.exists():
         try:
             save_watch_points(tuple(sorted(
                 (float(p), str(k).upper()[:1]) for p, k in wp)))
@@ -7278,7 +7283,16 @@ def backup_loop(tg: Telegram, poll_s: int = 60,
             stamp = (DB_PATH.stat().st_mtime if DB_PATH.exists() else 0.0,
                      ALLOW_PATH.stat().st_mtime if ALLOW_PATH.exists() else 0.0,
                      SETTINGS_PATH.stat().st_mtime if SETTINGS_PATH.exists() else 0.0,
-                     DAILY_PATH.stat().st_mtime if DAILY_PATH.exists() else 0.0)
+                     DAILY_PATH.stat().st_mtime if DAILY_PATH.exists() else 0.0,
+                     # The owner's armed plans and watch points ride the pinned
+                     # copy, but nothing re-uploaded it when they changed -- so
+                     # a plan he DROPPED stayed in the blob and came back on the
+                     # next Render boot (fresh disk, restore from the pin). Only
+                     # his own edits touch these files, so watching them costs
+                     # an upload per edit, never a repeating one.
+                     PLANS_PATH.stat().st_mtime if PLANS_PATH.exists() else 0.0,
+                     WATCH_POINTS_PATH.stat().st_mtime
+                     if WATCH_POINTS_PATH.exists() else 0.0)
             if stamp != last:
                 if backup_journal(tg):
                     last = stamp

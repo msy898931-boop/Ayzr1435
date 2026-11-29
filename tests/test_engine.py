@@ -854,6 +854,66 @@ class WatchPointsTest(unittest.TestCase):
              FakeFeed(mid=3770.0):
             self.assertIsNone(bot.watch_points_watch({}))
 
+    def test_an_emptied_list_does_not_resurrect_a_seeded_default(self):
+        """The seed is the owner's own list, not a shipped set.
+
+        Three points (3770/3780/3757) were hard-coded as the fallback, frozen
+        from a 4,100 tape. Emptying the list fell straight back to them, so the
+        owner could not actually clear his alerts -- and on a 3,650 market they
+        were 100+ points away anyway. With nothing seeded, "empty" means empty.
+        """
+        with unittest.mock.patch.dict(os.environ,
+                                      {"DESK_WATCH_POINTS": ""}, clear=False):
+            self.assertEqual(bot._watch_points_default(), ())
+
+    def test_a_cleared_list_stays_cleared_after_a_pinned_restore(self):
+        """Emptying the lists must survive the pinned restore, or the owner's
+        "شيلهن كلهن" undoes itself on the next Render boot.
+
+        Render has no disk: the container starts with NO plans.json, so
+        `load_plans()` falls through to `DESK_PLANS` -- which still holds the
+        four old scenarios. The blob's empty list is the owner's last word, so
+        the restore must WRITE an empty file to shadow that env seed. The old
+        code skipped an empty list (`and armed`), leaving no file and letting
+        the env resurrect everything the owner had deleted.
+        """
+        import json as _json
+        blob = _json.dumps({"trades": [], "plans": [], "watch_points": []})
+        stale_plans = ('[{"id":"1","kind":"break","level":3540.33,'
+                       '"direction":"short"}]')
+
+        class FakeTg:
+            def call(self, method, payload, timeout=25):
+                return {"result": {"pinned_message": {
+                    "document": {"file_name": bot.BACKUP_FILE,
+                                 "file_id": "f1"}}}}
+
+            def file_bytes(self, file_id):
+                return blob.encode()
+
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        saved = (bot.PLANS_PATH, bot.WATCH_POINTS_PATH,
+                 bot.PLANS, bot.WATCH_POINTS)
+        bot.PLANS_PATH = tmp / "plans.json"
+        bot.WATCH_POINTS_PATH = tmp / "watch_points.json"
+        bot.PLANS = ()
+        bot.WATCH_POINTS = ()
+        try:
+            with unittest.mock.patch.dict(os.environ,
+                                          {"DESK_PLANS": stale_plans,
+                                           "DESK_WATCH_POINTS": "3770:R"}):
+                bot.restore_journal(FakeTg())
+                self.assertTrue(bot.PLANS_PATH.exists(),
+                                "no file written: the env seed would win")
+                self.assertEqual(bot.load_plans(), (),
+                                 "the env seed resurrected a deleted plan")
+                self.assertEqual(bot.load_watch_points(), (),
+                                 "the env seed resurrected a deleted point")
+        finally:
+            (bot.PLANS_PATH, bot.WATCH_POINTS_PATH,
+             bot.PLANS, bot.WATCH_POINTS) = saved
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_a_missing_feed_returns_none_and_does_not_raise(self):
         saved = bot.read_market
         bot.read_market = lambda: (_ for _ in ()).throw(RuntimeError("no feed"))
