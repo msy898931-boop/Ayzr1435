@@ -410,6 +410,7 @@ def _parse_plans(spec: str) -> tuple[dict, ...]:
             "label": str(p.get("label") or "").strip(),
             "conf": str(p.get("conf") or "").strip(),
             "size": str(p.get("size") or "").strip(),
+            "why": str(p.get("why") or "").strip(),
         })
     return tuple(out)
 
@@ -8429,6 +8430,8 @@ def _plan_msg(plan: dict, bar: dict, live: float, vol: dict) -> str:
     if plan["targets"]:
         mine = " → ".join(num(t) for t in plan["targets"])
         lines.append(f"  🎯 أهدافك: <b>{mine}</b>")
+    if plan.get("why"):
+        lines += ["", f"💡 <b>ليش هالصفقة:</b>\n{esc(plan['why'])}"]
     lines.append("")
     if vol.get("ok") is True:
         lines.append(f"📊 <b>الحجم: مؤكّد</b> — {vol['vol']:,.0f} = "
@@ -8477,6 +8480,8 @@ def _plan_open_card(plan: dict, p: dict, row, vol: dict | None = None) -> str:
     if plan["targets"]:
         lines.append("  🎯 أهدافك: <b>"
                      + " → ".join(num(t) for t in plan["targets"]) + "</b>")
+    if plan.get("why"):
+        lines += ["", f"💡 <b>ليش دخلت:</b>\n{esc(plan['why'])}"]
     # The ladder explained: a rung is a partial exit, not a second target to
     # pick from. Without this line the owner cannot tell what "3 أهداف" means
     # for his money -- and a ladder he does not understand is worse than none.

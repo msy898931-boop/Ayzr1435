@@ -5264,6 +5264,25 @@ class ArmedPlansTest(_DbCase):
         self.assertIn("الحجم: ضعيف", card)
         self.assertIn("فخ", card)
 
+    def test_the_cards_say_why_the_trade_was_taken(self):
+        """The owner asked to be told WHY, not just that it fired.
+
+        A card that only says "a bar closed past 3,690" leaves him to rebuild
+        the reasoning himself, and an armed plan he cannot audit is one he
+        cannot trust. The `why` he wrote is carried into both cards -- the
+        trigger and the taken trade -- verbatim.
+        """
+        why = "إغلاق 4 ساعات فوق 3,690 = تأكيد انعكاس الأسبوع."
+        plan = dict(self.PLANS[0])
+        plan["why"] = why
+        p = bot._sized(3535.0, "short", 3540.33)
+        taken = bot._plan_open_card(plan, p, {"id": 7})
+        self.assertIn("ليش دخلت", taken)
+        self.assertIn("تأكيد انعكاس الأسبوع", taken)
+        fired = bot._plan_msg(plan, {"close": 3535.0}, 3535.0, {})
+        self.assertIn("ليش هالصفقة", fired)
+        self.assertIn("تأكيد انعكاس الأسبوع", fired)
+
     # ── the take: a fired plan becomes a real trade ──────────────────────
 
     def test_a_fired_plan_opens_a_real_trade(self):
