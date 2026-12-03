@@ -5295,7 +5295,8 @@ class ArmedPlansTest(_DbCase):
                  "live": 3535.0, "vol": {"ok": True, "vol": 3000.0,
                                          "mult": 1.5, "median": 2000.0}}
         tg = unittest.mock.Mock()
-        bot._take_plan(tg, {bot.SEED_CHATS[0]}, fired)
+        with unittest.mock.patch.object(bot, "PLANS_ALERT_ONLY", False):
+            bot._take_plan(tg, {bot.SEED_CHATS[0]}, fired)
         self.assertEqual(len(bot.all_trades()), before + 1)
         t = bot.all_trades()[-1]
         self.assertEqual(t["direction"], "short")
@@ -5318,7 +5319,8 @@ class ArmedPlansTest(_DbCase):
                  "bar": {"close": 3535.0, "high": 3536.0, "low": 3534.0,
                          "open": 3535.0},
                  "live": 3535.0, "vol": None}
-        bot._take_plan(unittest.mock.Mock(), {bot.SEED_CHATS[0]}, fired)
+        with unittest.mock.patch.object(bot, "PLANS_ALERT_ONLY", False):
+            bot._take_plan(unittest.mock.Mock(), {bot.SEED_CHATS[0]}, fired)
         open_now = bot.open_trades()
         self.assertTrue(any(t["note"] == "plan:1" for t in open_now))
 
@@ -5335,7 +5337,8 @@ class ArmedPlansTest(_DbCase):
         sent = []
         tg = unittest.mock.Mock()
         tg.send.side_effect = lambda c, text, *a, **k: sent.append(text)
-        bot._take_plan(tg, {bot.SEED_CHATS[0]}, fired)
+        with unittest.mock.patch.object(bot, "PLANS_ALERT_ONLY", False):
+            bot._take_plan(tg, {bot.SEED_CHATS[0]}, fired)
         self.assertEqual(len(bot.all_trades()), before, "a second position opened")
         self.assertTrue(sent, "the refusal was silent")
         self.assertIn("ما خدت الصفقة", sent[0])
@@ -5365,7 +5368,8 @@ class ArmedPlansTest(_DbCase):
              unittest.mock.patch.object(bot, "plan_check",
                                         return_value={"plan": None,
                                                       "reason": "no_signal",
-                                                      "detail": ""}):
+                                                      "detail": ""}), \
+             unittest.mock.patch.object(bot, "PLANS_ALERT_ONLY", False):
             bot.desk_tick(tg, {bot.SEED_CHATS[0]}, {})
         self.assertEqual(len(bot.all_trades()), before + 1)
 
@@ -5400,9 +5404,75 @@ class ArmedPlansTest(_DbCase):
                  "bar": {"close": 3535.0, "high": 3536.0, "low": 3534.0,
                          "open": 3535.0},
                  "live": 3535.0, "vol": None}
-        bot._take_plan(tg, allow, fired)
+        with unittest.mock.patch.object(bot, "PLANS_ALERT_ONLY", False):
+            bot._take_plan(tg, allow, fired)
         self.assertIn("100", sent)
         self.assertIn("200", sent)
+
+    def test_alert_only_announces_the_scenario_and_opens_nothing(self):
+        """The owner's current rule: "ينبهني ويقلي اذا السيناريو تحقق شرطو
+        وبفوت انا باخ". A triggered scenario must reach him WITH the numbers
+        and must NOT put a position in the book."""
+        before = len(bot.all_trades())
+        fired = {"plan": dict(self.PLANS[0]),
+                 "bar": {"close": 3535.0, "high": 3536.0, "low": 3534.0,
+                         "open": 3535.0},
+                 "live": 3535.0, "vol": {"ok": True, "vol": 3000.0,
+                                         "mult": 1.5, "median": 2000.0}}
+        sent = []
+        tg = unittest.mock.Mock()
+        tg.send.side_effect = lambda c, text, *a, **k: sent.append(text)
+        with unittest.mock.patch.object(bot, "PLANS_ALERT_ONLY", True):
+            bot._take_plan(tg, {bot.SEED_CHATS[0]}, fired)
+        self.assertEqual(len(bot.all_trades()), before,
+                         "alert-only must not open a position")
+        self.assertEqual(bot.open_trades(), [], "the book must stay empty")
+        self.assertTrue(sent, "the alert was silent")
+        card = sent[0]
+        # The three things he needs to place the order himself.
+        p = bot._sized(3535.0, "short", 3540.33)
+        self.assertIn("ما فتحت صفقة", card)
+        self.assertIn(f"{p['entry']:,.2f}", card)
+        self.assertIn(f"{p['stop']:,.2f}", card)
+        self.assertIn("3,529.00", card)          # his own first rung
+        self.assertIn("القرار إلك", card)
+
+    def test_alert_only_still_reaches_the_owner_alone(self):
+        """An alert carries entry, stop and size -- the owner's money -- so it
+        follows the same audience rule as a trade card: the desk's chats, which
+        under OWNER_ONLY means the owner and no guest."""
+        sent = []
+        tg = unittest.mock.Mock()
+        tg.send.side_effect = lambda c, text, *a, **k: sent.append(str(c))
+        fired = {"plan": dict(self.PLANS[0]),
+                 "bar": {"close": 3535.0, "high": 3536.0, "low": 3534.0,
+                         "open": 3535.0},
+                 "live": 3535.0, "vol": None}
+        allow = {"100", bot.SEED_CHATS[0]}
+        with unittest.mock.patch.object(bot, "PLANS_ALERT_ONLY", True):
+            bot._take_plan(tg, allow, fired)
+        self.assertEqual(sent, bot._desk_chats(allow))
+        self.assertNotIn("100", sent, "a guest must not read the owner's book")
+
+    def test_alert_only_does_not_touch_the_journal_or_the_gates(self):
+        """Alert-only is a reporting mode, not a trading one: with a position
+        already open it must still alert (the scenario fired -- a fact) and
+        still open nothing, never the "ما خدت الصفقة" refusal."""
+        bot.add_trade("short", 3545.0, 3554.0, 3530.0, bot.LOT, note="desk")
+        before = len(bot.all_trades())
+        sent = []
+        tg = unittest.mock.Mock()
+        tg.send.side_effect = lambda c, text, *a, **k: sent.append(text)
+        fired = {"plan": dict(self.PLANS[0]),
+                 "bar": {"close": 3535.0, "high": 3536.0, "low": 3534.0,
+                         "open": 3535.0},
+                 "live": 3535.0, "vol": None}
+        with unittest.mock.patch.object(bot, "PLANS_ALERT_ONLY", True):
+            bot._take_plan(tg, {bot.SEED_CHATS[0]}, fired)
+        self.assertEqual(len(bot.all_trades()), before)
+        self.assertTrue(sent)
+        self.assertIn("سيناريوك تحقّق شرطو", sent[0])
+        self.assertNotIn("ما خدت الصفقة", sent[0])
 
     def test_no_plans_means_silence_and_no_market_read(self):
         """With nothing armed the watch must cost nothing -- not even a quote."""

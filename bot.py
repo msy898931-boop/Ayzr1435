@@ -216,6 +216,14 @@ MAX_TRADES_DAY = int(os.environ.get("DESK_MAX_TRADES_DAY", "20") or "20")
 # Turning it off (DESK_PLANS_ONLY=0) restores the old desk without a revert.
 PLANS_ONLY = os.environ.get("DESK_PLANS_ONLY", "1").strip().lower() not in \
     ("0", "off", "no", "false")
+# ALERT-ONLY plans. The owner's latest word: "خلي البوت ينبهني لبقا ياخد صفقات
+# بس ينبهني ويقلي اذا السيناريو تحقق شرطو وبفوت انا باخ". So a fired scenario
+# ANNOUNCES itself with its own entry/stop/targets and opens NOTHING -- he takes
+# the trade by hand if he agrees. The gates, the sizing and the journal stay
+# untouched; only the book entry is skipped. DESK_PLANS_ALERT_ONLY=0 restores
+# auto-taking without a revert.
+PLANS_ALERT_ONLY = os.environ.get("DESK_PLANS_ALERT_ONLY", "1").strip().lower() \
+    not in ("0", "off", "no", "false")
 # The rest gap: after a trade CLOSES (a win or a loss), the desk waits this many
 # minutes before it may open the next one. The owner asked for it once -- a fresh
 # signal one second after a stop is usually the SAME move taken again. He has
@@ -8502,6 +8510,58 @@ def _plan_open_card(plan: dict, p: dict, row, vol: dict | None = None) -> str:
     return "\n".join(lines)
 
 
+def _plan_alert_card(plan: dict, p: dict, fired: dict, vol: dict | None = None) -> str:
+    """The card for a scenario that TRIGGERED under alert-only mode.
+
+    It is not a trade report -- nothing was opened. It has to hand the owner
+    everything he needs to place the order himself: which scenario, the exact
+    bar that proved it, entry, stop, the ladder, and the R of each rung. The
+    numbers come from the same `_sized` the auto-take uses, so the card and the
+    trade it replaces can never disagree.
+    """
+    d = plan["direction"]
+    arrow = "🟢 شراء" if d == "long" else "🔴 بيع"
+    kind_txt = "كسر بإغلاق" if plan["kind"] == "break" else "فيتل وارتجاع"
+    bar = fired.get("bar") or {}
+    lines = [f"🔔 <b>سيناريوك تحقّق شرطو — ما فتحت صفقة</b>"]
+    if plan["label"]:
+        lines.append(f"<b>{esc(plan['label'])}</b>")
+    lines += [
+        "",
+        f"<b>الحدث:</b> {kind_txt} عند <b>{num(plan['level'])}</b>",
+    ]
+    if bar:
+        lines.append(f"<b>الشمعة:</b> إغلاق <b>{num(bar['close'])}</b> "
+                     f"(قمة {num(bar['high'])} · قاع {num(bar['low'])})")
+    rungs = _plan_rungs(plan, p, fired)
+    lines += [
+        "",
+        f"{arrow}",
+        f"  الدخول: <b>{num(p['entry'])}</b>",
+        (f"  الوقف: <b>{num(p['stop'])}</b> "
+         f"({p['risk_pts']:.0f} نقطة · −${p['risk_usd']:.0f})"),
+    ]
+    if rungs:
+        lines.append("  🎯 الأهداف:")
+        for i, t in enumerate(rungs, 1):
+            gain = (t - p["entry"]) * (1 if d == "long" else -1)
+            rr = gain / p["risk_pts"] if p["risk_pts"] else 0
+            lines.append(f"     {i}. <b>{num(t)}</b> "
+                         f"({gain:+.1f} نقطة · {rr:+.2f}R)")
+    if plan.get("why"):
+        lines += ["", f"💡 <b>ليش هالسيناريو:</b>\n{esc(plan['why'])}"]
+    if vol:
+        if vol.get("ok") is True:
+            lines.append(f"📊 <b>الحجم:</b> مؤكّد — {vol['vol']:,.0f} "
+                         f"({vol['mult']:.1f}× المعدّل).")
+        elif vol.get("ok") is False:
+            lines.append(f"⚠️ <b>الحجم:</b> ضعيف — {vol['vol']:,.0f} "
+                         f"({vol['mult']:.1f}× المعدّل). ممكن يكون فخ.")
+    lines += ["", ("<i>القرار إلك: إذا بدك الصفقة، دخّلها بمنصتك "
+                    "بالأرقام فوق. ما سجّلت شي بالقاعدة.</i>")]
+    return "\n".join(lines)
+
+
 def _plan_blocked_card(plan: dict, why: str, t=None) -> str:
     """The plan fired but the desk's own gate refused the trade.
 
@@ -8600,7 +8660,11 @@ def plans_watch(seen: dict) -> dict | None:
 
 
 def _take_plan(tg: Telegram, allow: set[str], fired: dict) -> None:
-    """Take the trade for a triggered armed plan, through the desk's own gates.
+    """Act on a triggered armed plan: alert the owner, or take the trade.
+
+    Under PLANS_ALERT_ONLY (the owner's current choice) it ANNOUNCES the
+    scenario with its entry, stop and ladder and stops there -- he places the
+    order himself. Otherwise it takes the trade as before.
 
     The owner asked for the scenario to BECOME a trade: "بياخد صفقة منو
     وبسجلها وبراقبها". It is written with `add_trade` (so `grade()` settles it
@@ -8619,6 +8683,12 @@ def _take_plan(tg: Telegram, allow: set[str], fired: dict) -> None:
     p["up"], p["dn"] = 0, 0
     p["strong"] = False
     p["r15"] = None
+    if PLANS_ALERT_ONLY:
+        # The owner takes it himself. Same numbers, no position, no journal row.
+        for c in _desk_chats(allow):
+            tg.send(c, _plan_alert_card(plan, p, fired, fired.get("vol")),
+                    menu_reply_kb(c))
+        return
     op = open_trades()
     if len(op) >= MAX_OPEN:
         for c in _desk_chats(allow):
