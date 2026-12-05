@@ -1,3 +1,24 @@
+## The gate: friends read the desk, the world does not (2026-12-04)
+
+- ⭐ **The desk was PUBLIC until now.** `/map`, `/map.json`, `/chart.json`,
+  `/price` answered any caller with the owner's entry, stop, dollar size and
+  journal. He asked for his friends to read it from a phone with **ONE shared
+  password**, unlimited friends. Built the gate: `DESK_GATE_PASSWORD` set ->
+  stranger gets 302->`/login` (browser) or 401 (API) on every route except
+  `/login`, `/gate`, `/health`. Unset -> behaves exactly as before, so nobody
+  is ever locked out of his own page.
+- ⭐ **The cookie is HMAC-signed over its own expiry -- no session store**,
+  the only state that survives a restart on a diskless free plan. Key derived
+  from the password, so **changing the password kills every old cookie**. 8
+  wrong guesses per client per 15 min. `Secure` only when
+  `X-Forwarded-Proto: https`.
+- ⚠ **`/health` must stay open** (Render polls it) and must never carry a
+  level or a price -- counts and flags only. A test pins that.
+- ⚠ **A redirect test must not follow the redirect** -- urllib follows 302,
+  so a gate test silently passes on the login page. `_NoRedirect` needed.
+- 15 gate tests, real loopback server, no mocks. Suite 498. Commit `58ff877`.
+  Live: /map 302, /map.json 401, wrong pw 401, right pw 200 + cookie, /map 200.
+
 # Project memory — index
 
 Three projects live in this workspace. This file is the durable index; the full
