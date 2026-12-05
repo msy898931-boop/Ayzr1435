@@ -1,3 +1,24 @@
+## Map page speed + escaping (2026-11-17)
+
+- ⭐ **One page load read the same frame at three depths → three round-trips.**
+  `map_payload` was 24.0s; `bars()` now caches each frame for 5s keyed by
+  **timeframe only** (`BARS_TTL`/`_BARS_CACHE`/`_BARS_LOCK` — ThreadingHTTPServer,
+  so the lock is mandatory). A shallow read is served from the cached deeper
+  frame: **24s → 3.6s cold / 0.3s warm**, bar calls 12 → 6 (one per frame).
+- ⭐ **Never answer a DEEPER request from a shallower cache** — that is a silent
+  truncation and every level built on it uses a shorter window. `hit[1] >= limit`
+  serves, else refetch at `max(limit, depth)`. The QUOTE is never cached.
+- ⭐ **`map.html` had no escaping helper at all.** A plan's `label` (owner's own
+  typing) and news `tag`/`title`/`when` (third-party RSS) went raw into
+  `innerHTML`; the cards escaped only the *title*, so `card_full`, `card_news`,
+  `daily_analysis` printed a raw `<b>` from the feed. One `esc()` in the page +
+  `esc()` on tag/when in all three cards.
+- ⚠ **Mutation-check a security test or it may be a no-op.** My first escaping
+  test passed with the hole restored — I had reverted only ONE of three sites.
+- `PLANS` is read at CALL time and only loads at boot (`data/plans.json` or
+  `DESK_PLANS`); there is no runtime "add a plan" path, so no staleness bug.
+- Suite **517**, ~56s (the cache speeds the tests too). Commit `6c8b0dd`.
+
 ## PWA: the map is the app (2026-12-04)
 
 - ⭐ **The map page is now an installable app** (owner: "make THIS the app").
