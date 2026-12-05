@@ -53,6 +53,39 @@
   .sc.long { border-color:#3fb950; } .sc.short { border-color:#f85149; }
   .sc h3 { margin:0 0 5px; font-size:15px; }
   .kv { font-size:13px; margin:2px 0; }
+
+  /* ---- a TRADE card: the argument, not just the price ------------------ */
+  .trade { background:#12171e; border:1px solid #30363d; border-radius:14px;
+           padding:0; margin:14px 0; overflow:hidden; }
+  .trade > .hd { display:flex; align-items:center; gap:10px; flex-wrap:wrap;
+                 padding:12px 16px; background:#0f141a; }
+  .trade.long > .hd { border-bottom:2px solid #3fb950; }
+  .trade.short > .hd { border-bottom:2px solid #f85149; }
+  .trade > .hd .name { font-size:15px; font-weight:700; flex:1; min-width:140px; }
+  .trade > .bd { padding:14px 16px; }
+  .badge { font-size:11px; font-weight:700; padding:3px 9px; border-radius:20px;
+           border:1px solid; letter-spacing:.3px; white-space:nowrap; }
+  .g-A { color:#3fb950; border-color:#2b6b3a; background:rgba(63,185,80,.12); }
+  .g-B { color:#e3b341; border-color:#6b5a1f; background:rgba(227,179,65,.12); }
+  .g-C { color:#f85149; border-color:#6e2b28; background:rgba(248,81,73,.12); }
+  .wait { color:#8b949e; border-color:#30363d; background:#161b22; }
+  .nums { display:grid; grid-template-columns:repeat(auto-fit,minmax(94px,1fr));
+          gap:8px; margin:0 0 12px; }
+  .nums div { background:#0f141a; border:1px solid #21262d; border-radius:9px;
+              padding:7px 10px; }
+  .nums .lbl { font-size:11px; color:#8b949e; display:block; }
+  .nums .val { font-size:15px; font-weight:700; font-variant-numeric:tabular-nums; }
+  .sect { margin-top:11px; }
+  .sect > .t { font-size:12px; font-weight:700; letter-spacing:.4px;
+               margin-bottom:5px; display:block; }
+  .t-why { color:#58a6ff; } .t-cond { color:#e3b341; } .t-kill { color:#f85149; }
+  .sect ul { margin:0; padding-inline-start:17px; }
+  .sect li { font-size:13px; margin:3px 0; color:#c9d1d9; }
+  .gates { display:flex; gap:6px; flex-wrap:wrap; margin-top:10px; }
+  .gt { font-size:11px; padding:3px 8px; border-radius:6px; border:1px solid;
+        font-variant-numeric:tabular-nums; }
+  .gt.ok { color:#3fb950; border-color:#2b6b3a; background:rgba(63,185,80,.08); }
+  .gt.no { color:#f85149; border-color:#6e2b28; background:rgba(248,81,73,.08); }
   .warn { background:rgba(227,179,65,.10); border:1px solid #6b5a1f;
           border-radius:10px; padding:11px 15px; font-size:14px; margin:12px 0; }
   .bear { background:rgba(248,81,73,.10); border:1px solid #6e2b28;
@@ -62,6 +95,11 @@
   ul { padding-inline-start:18px; margin:6px 0; }
   li { margin:3px 0; font-size:14px; }
   code { background:#21262d; padding:1px 6px; border-radius:5px; font-size:13px; }
+  .jump { display:flex; flex-wrap:wrap; gap:8px; margin:16px 0 4px; }
+  .jump a { font-size:12px; text-decoration:none; color:#c9d1d9;
+            background:#161b22; border:1px solid #30363d; border-radius:20px;
+            padding:5px 12px; }
+  .jump a:hover { border-color:#58a6ff; color:#58a6ff; }
   .legend { display:flex; flex-wrap:wrap; gap:14px; margin:2px 0 10px;
             font-size:12px; color:#8b949e; }
   .legend .sw { display:inline-block; width:11px; height:11px; border-radius:3px;
@@ -101,25 +139,41 @@
     </div>
   </div>
 
+  <nav class="jump">
+    <a href="#trade">⏰ وين أشتري وأبيع</a>
+    <a href="#scen">🎯 السيناريوهات</a>
+    <a href="#levels">🗺️ المستويات</a>
+    <a href="#eye">👁️ عين المحلل</a>
+    <a href="#daily">📊 التحليل اليومي</a>
+    <a href="#read">🧠 قراءتي</a>
+  </nav>
+
   <div id="planbox"></div>
 
   <div id="verdict"></div>
 
-  <h2>👁️ عين المحلل (شو لاحظت)</h2>
-  <div id="insights">—</div>
-
+  <h2 id="trade">⏰ وين أشتري ووين أبيع — بكل رقم وسبب</h2>
+  <div class="muted" style="margin-bottom:8px">كل صفقة معها ليش هي صفقة، شو الشروط اللي لازم تتحقق، وشو يلغيها. الدرجة من الفريمات والمستوى والترند — مو من راسي.</div>
   <div class="grid">
-    <div class="card">
-      <h2 style="margin-top:0">📐 فيبوناتشي</h2>
-      <div id="fibo" class="muted">—</div>
+    <div>
+      <h2 style="margin-top:0; color:#3fb950">🟢 الشراء</h2>
+      <div id="buyplay" class="muted">—</div>
     </div>
-    <div class="card">
-      <h2 style="margin-top:0">📉 دايفرجنس</h2>
-      <div id="diverg" class="muted">—</div>
+    <div>
+      <h2 style="margin-top:0; color:#f85149">🔴 البيع</h2>
+      <div id="sellplay" class="muted">—</div>
     </div>
   </div>
 
-  <h2>🗺️ خريطة المستويات</h2>
+  <h2 id="scen">🎯 السيناريوهات — الطرق الثلاث اللي ممكن يمشيها السوق</h2>
+  <div id="scen-box">—</div>
+
+  <div id="honesty"></div>
+
+  <h2 id="armed">🎯 السيناريوهات المسلّحة — اللي أنا نصّبتها</h2>
+  <div id="armed-box" class="muted">—</div>
+
+  <h2 id="levels">🗺️ خريطة المستويات</h2>
   <div class="card"><div id="ladder">—</div></div>
 
   <div class="grid">
@@ -137,13 +191,26 @@
     </div>
   </div>
 
-  <h2>🎬 السيناريوهات</h2>
-  <div id="scen">—</div>
+  <h2 id="eye">👁️ عين المحلل (شو لاحظت)</h2>
+  <div id="insights">—</div>
 
-  <h2>🎯 السيناريوهات المسلّحة — اللي أنا نصّبتها</h2>
-  <div id="armed" class="muted">—</div>
+  <div class="grid">
+    <div class="card">
+      <h2 style="margin-top:0">📐 فيبوناتشي</h2>
+      <div id="fibo" class="muted">—</div>
+    </div>
+    <div class="card">
+      <h2 style="margin-top:0">📉 دايفرجنس</h2>
+      <div id="diverg" class="muted">—</div>
+    </div>
+  </div>
 
-  <h2>🧠 قراءتي للسوق — نفس كرت البوت حرفياً</h2>
+  <h2 id="daily">📊 التحليل اليومي — نفس تقرير البوت حرفياً</h2>
+  <div class="card">
+    <div id="daily-body" class="muted">—</div>
+  </div>
+
+  <h2 id="read">🧠 قراءتي للسوق — نفس كرت البوت حرفياً</h2>
   <div class="card">
     <div id="read-body" class="muted">—</div>
   </div>
@@ -152,20 +219,6 @@
   <div class="card">
     <div id="rpt-body" class="muted">—</div>
   </div>
-
-  <h2>⏰ إيمتى تشتري وإيمتى تبيع</h2>
-  <div class="grid">
-    <div class="card">
-      <h2 style="margin-top:0; color:#f85149">🔴 البيع (مع الاتجاه)</h2>
-      <div id="sellplay" class="muted">—</div>
-    </div>
-    <div class="card">
-      <h2 style="margin-top:0; color:#3fb950">🟢 الشراء (مضاد — بحذر)</h2>
-      <div id="buyplay" class="muted">—</div>
-    </div>
-  </div>
-
-  <div id="honesty"></div>
 
   <div class="muted" style="margin-top:24px; text-align:center">
     قراءة آلية من بيانات السوق الحيّة — مو نصيحة مالية · الوقف إلزامي دايماً.
@@ -241,53 +294,116 @@ function render(d){
     ? d.news.map(n=>`• ${esc(n.tag)} ${esc(n.title)}${n.when?` <span class="muted">(${esc(n.when)})</span>`:""}`).join("<br>")
     : "— ما في أخبار";
 
-  document.getElementById("scen").innerHTML = (d.scenarios||[]).map(s=>{
+  // ---- a TRADE card ----------------------------------------------------
+  // One renderer for every priced setup, so the scenarios and the playbook can
+  // never show the same trade two different ways. Every line it prints is a
+  // field the engine sent -- the page adds no opinion of its own.
+  const gradeBadge = s => s.grade
+    ? `<span class="badge g-${esc(s.grade)}">درجة ${esc(s.grade)}</span>` : "";
+  const list = (items, cls, title) => (items && items.length)
+    ? `<div class="sect"><span class="t ${cls}">${title}</span><ul>${items.map(x=>`<li>${esc(x)}</li>`).join("")}</ul></div>`
+    : "";
+  const gatesRow = g => (g && g.length)
+    ? `<div class="gates">${g.map(x=>`<span class="gt ${x.ok?'ok':'no'}">${esc(x.name)} ${esc(x.val)}${x.ok?'':' ✗'}</span>`).join("")}</div>`
+    : "";
+
+  function tradeCard(s, opts){
+    const o = opts || {};
+    const isLong = s.side === "long" || s.direction === "long";
+    const dirTxt = isLong ? "شراء 🟢" : "بيع 🔴";
+    const head = o.title || (isLong ? "شراء" : "بيع");
+    const trig = s.trigger != null ? s.trigger : s.entry;
+    const waiting = s.waiting
+      ? `<span class="badge wait">انتظار — بعيد ${F(s.dist_pts)} نقطة</span>` : "";
+    const dist = s.dist_atr != null
+      ? `<span class="muted">يبعد ${F(s.dist_pts)} نقطة (${s.dist_atr.toFixed(1)}× تقلّب الساعة)</span>` : "";
+    // Only levels BEYOND the take-profit, in the trade's own direction -- a
+    // level 148 points away printed beside a 17-point target reads as a target
+    // the trade was never aimed at. These are "what comes after", and saying
+    // so is the difference between a map and a promise.
+    const beyond = (s.targets || []).filter(x => isLong ? x > s.target : x < s.target);
+    const tgts = beyond.length
+      ? `<div><span class="lbl">بعد الهدف — لو كمّل</span><span class="val" style="font-size:13px">${beyond.map(F).join(" ← ")}</span></div>` : "";
+    const ladder = (s.ladder && s.ladder.length)
+      ? `<div class="kv muted" style="margin-top:6px">🎯 سلّم الأهداف: ${s.ladder.map((r,i)=>`${i+1}) ${F(r.level)} (+$${r.gain_usd.toFixed(0)})`).join(" · ")}</div>` : "";
+    return `<div class="trade ${isLong?'long':'short'}">
+      <div class="hd">
+        <span class="name">${esc(head)}</span>
+        ${gradeBadge(s)}
+        ${waiting}
+      </div>
+      <div class="bd">
+        <div class="nums">
+          <div><span class="lbl">الدخول</span><span class="val">${F(trig)}</span></div>
+          <div><span class="lbl">الوقف</span><span class="val res">${F(s.stop)}</span></div>
+          <div><span class="lbl">الهدف</span><span class="val sup">${F(s.target)}</span></div>
+          <div><span class="lbl">R:R</span><span class="val">${s.rr!=null?s.rr.toFixed(2):"—"}</span></div>
+          <div><span class="lbl">الخطر</span><span class="val">$${s.risk_usd!=null?s.risk_usd.toFixed(0):"—"}</span></div>
+          ${tgts}
+        </div>
+        ${dist?`<div class="kv" style="margin-bottom:8px">${dist}</div>`:""}
+        ${ladder}
+        ${s.grade_why?`<div class="kv muted" style="margin-top:6px">${esc(s.grade_why)}</div>`:""}
+        ${list(s.why, "t-why", "🔍 ليش هالصفقة")}
+        ${list(s.conditions, "t-cond", "✅ الشروط — متى تنفّذ")}
+        ${list(s.invalidates, "t-kill", "❌ شو يلغيها")}
+        ${gatesRow(s.gates)}
+        ${o.when?`<div class="kv muted" style="margin-top:8px">المشغّل: ${esc(o.when)}</div>`:""}
+      </div>
+    </div>`;
+  }
+
+  document.getElementById("scen-box").innerHTML = (d.scenarios||[]).map(s=>{
     const isLong = s.side==="long";
     // A trigger too far to reach is a LEVEL TO WATCH, never a priced trade:
     // no stop/target is sent, so quoting them would print "undefined".
     if (s.reachable === false){
-      return `<div class="sc ${isLong?'long':'short'}">
-      <h3>${isLong?"🟢 مستوى فوق":"🔴 مستوى تحت"}</h3>
-      <div class="kv"><b>${F(s.trigger)}</b> — بعيد ${F(Math.abs(s.trigger-(d.live||0)))} نقطة · مستوى للمراقبة، مش صفقة اليوم.</div>
+      return `<div class="trade ${isLong?'long':'short'}">
+      <div class="hd"><span class="name">${isLong?"🟢 مستوى فوق":"🔴 مستوى تحت"}</span>
+        <span class="badge wait">للمراقبة</span></div>
+      <div class="bd"><div class="kv"><b>${F(s.trigger)}</b> — بعيد ${F(Math.abs(s.trigger-(d.live||0)))} نقطة · مستوى للمراقبة، مش صفقة اليوم.</div></div>
     </div>`;
     }
-    return `<div class="sc ${isLong?'long':'short'}">
-      <h3>${isLong?"🟢 سيناريو صعود":"🔴 سيناريو هبوط"}</h3>
-      <div class="kv"><b>المشغّل:</b> ${isLong?"اختراق":"كسر"} <b>${F(s.trigger)}</b> ${s.next?`· التالي ${F(s.next)}`:""}</div>
-      <div class="kv"><b>الوقف:</b> ${F(s.stop)} · <b>الهدف:</b> ${F(s.target)} · R:R ${s.rr?.toFixed(2)} (مخاطرة $${s.risk_usd?.toFixed(0)})</div>
-    </div>`;
+    return tradeCard({...s, entry: s.trigger}, {title: (isLong?"🟢 ":"🔴 ") + (s.name || (isLong?"سيناريو صعود":"سيناريو هبوط"))});
   }).join("") || "—";
 
-  // the analysis layer: verdict, named scenarios, buy/sell playbook, honesty
+      // the analysis layer: verdict, named scenarios, buy/sell playbook, honesty
   const a = d.analysis;
   if (a){
     const cls = a.side==="sell"?"bear":"warn";
     document.getElementById("verdict").innerHTML =
-      `<div class="${cls}" style="margin-top:12px"><b>🎯 الحكم:</b> ${a.verdict}</div>` +
+      `<div class="${cls}" style="margin-top:12px"><b>🎯 الحكم:</b> ${esc(a.verdict)}</div>` +
       (a.news_note ? `<div class="info" style="margin-top:8px">${a.news_note}</div>` : "");
 
-    document.getElementById("scen").innerHTML = (a.scenarios||[]).map(s=>{
+    // The named scenarios are THE scenario section -- the same three the engine
+    // prices, each with its argument. The breakout entries live in the playbook
+    // below, so printing them here as well would show one idea twice.
+    document.getElementById("scen-box").innerHTML = (a.scenarios||[]).map(s=>{
       const isLong = s.side==="long";
-      return `<div class="sc ${isLong?'long':'short'}">
-        <h3>${isLong?"🟢":"🔴"} ${s.name} <span class="pill">${s.tag||""}</span></h3>
-        <div class="kv"><b>المشغّل:</b> ${isLong?"اختراق":"كسر"} <b>${F(s.trigger)}</b>${(s.targets&&s.targets.length)?` · الأهداف ${s.targets.map(F).join(" ← ")}`:""}</div>
-        <div class="kv"><b>الوقف:</b> ${F(s.stop)} · <b>الهدف:</b> ${F(s.target)} · R:R ${s.rr?.toFixed(2)}</div>
-      </div>`;
+      if (s.reachable === false){
+        return `<div class="trade ${isLong?'long':'short'}">
+          <div class="hd"><span class="name">${isLong?"🟢":"🔴"} ${esc(s.name)}</span>
+            <span class="badge wait">للمراقبة</span></div>
+          <div class="bd"><div class="kv"><b>${F(s.trigger)}</b> — بعيد ${F(Math.abs(s.trigger-(d.live||0)))} نقطة · مستوى للمراقبة، مش صفقة اليوم.</div></div>
+        </div>`;
+      }
+      return tradeCard(s, {title: `${isLong?"🟢":"🔴"} ${s.name}${s.tag?` — ${s.tag}`:""}`});
     }).join("") || "—";
 
-    const playRow = s => `<div class="kv">• <b>${s.kind}:</b> ${s.when}<br><span class="muted">دخول ${F(s.entry)} · وقف ${F(s.stop)} · هدف ${F(s.target)} · R:R ${s.rr?.toFixed(2)}</span></div>`;
+    const playRow = s => tradeCard(s, {title: `• ${s.kind} — ${s.when}`});
     document.getElementById("sellplay").innerHTML = (a.sell||[]).map(playRow).join("") || "— ما في نمط بيع واضح";
     document.getElementById("buyplay").innerHTML = (a.buy||[]).map(playRow).join("") || "— ما في نمط شراء واضح";
 
     document.getElementById("honesty").innerHTML = a.honesty
-      ? `<div class="warn" style="margin-top:16px"><b>⚠️ ملاحظة الصدق:</b> ${a.honesty}</div>` : "";
+      ? `<div class="warn" style="margin-top:16px"><b>⚠️ ملاحظة الصدق:</b> ${esc(a.honesty)}</div>` : "";
   }
+
 
   // The owner's ARMED scenarios: his own levels, shown as a list of cards.
   // They are separate from plan()/scenarios() because they are HIS, and the
   // page must show them or the setups he installed would be invisible here.
   const armed = d.armed || [];
-  document.getElementById("armed").innerHTML = armed.length
+  document.getElementById("armed-box").innerHTML = armed.length
     ? `<div class="muted" style="margin-bottom:8px">البوت بيراقب هدول وبيبعت لحظة ما ينطلقو.</div>` +
       armed.map(p=>{
         const isLong = p.direction === "long";
@@ -331,6 +447,22 @@ function render(d){
   // straight from map.json's report key. One report, two views.
   renderReport(d.report);
   renderRead(d.read);
+  renderDaily(d.daily);
+}
+
+// One painter for a card the server built: the lines arrive with their own
+// markup and their user text already escaped, so the page prints them as-is.
+// A second assembly here would be a second report -- the exact drift the report
+// and the read card were built to prevent.
+function paintCard(id, card, empty){
+  const el = document.getElementById(id);
+  if (!card || !card.lines || !card.lines.length){ el.textContent = empty; return; }
+  el.classList.remove("muted");
+  el.innerHTML = card.lines.join("<br>");
+}
+
+function renderDaily(c){
+  paintCard("daily-body", c, "— ما في تحليل يومي هلّق");
 }
 
 function renderReport(r){
@@ -339,10 +471,7 @@ function renderReport(r){
   // lines already carry their own <b>/<i> and have user text escaped, so the
   // page prints them as-is: the page and the bot can never say different things,
   // because there is one text.
-  const el = document.getElementById("rpt-body");
-  if (!r || !r.lines || !r.lines.length){ el.textContent = "— ما في تقرير هلّق"; return; }
-  el.classList.remove("muted");
-  el.innerHTML = r.lines.join("<br>");
+  paintCard("rpt-body", r, "— ما في تقرير هلّق");
 }
 
 function renderRead(r){
@@ -350,10 +479,7 @@ function renderRead(r){
   // card -- the stance, the priced entries, the pivots, the honest win rate --
   // built on the server and printed verbatim. If the page rendered its own
   // summary instead, it would be a second, shallower view of the same tape.
-  const el = document.getElementById("read-body");
-  if (!r || !r.lines || !r.lines.length){ el.textContent = "— ما في قراءة هلّق"; return; }
-  el.classList.remove("muted");
-  el.innerHTML = r.lines.join("<br>");
+  paintCard("read-body", r, "— ما في قراءة هلّق");
 }
 
 async function tick(){
@@ -372,6 +498,7 @@ async function reportTick(){
       const d = await r.json();
       renderReport(d.report);
       renderRead(d.read);
+      renderDaily(d.daily);
     }
   } catch(e){}
 }

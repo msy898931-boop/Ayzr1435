@@ -2831,7 +2831,8 @@ def divergence_read() -> list[dict]:
     return out
 
 
-def daily_analysis(now: datetime | None = None) -> str:
+def daily_analysis(now: datetime | None = None,
+                   m: dict | None = None) -> str:
     """THE DAILY READ -- the whole hand-written analysis, once a day, in Arabic.
 
     This is the piece the owner asked for: the same shape as the analysis I write
@@ -2846,9 +2847,11 @@ def daily_analysis(now: datetime | None = None) -> str:
     divergence are facts about the swings, and the honesty line says what could
     go wrong. Nothing is invented; a missing piece drops its section.
 
-    `now` lets the caller stamp the time (tests pass a fixed one).
+    `now` lets the caller stamp the time (tests pass a fixed one). `m` lets a
+    caller that already read the tape hand it over, so the page pays for ONE
+    read instead of two -- the same contract report_payload keeps.
     """
-    m = read_market()
+    m = m or read_market()
     q, live = m["q"], m["live"]
     res, sup = _levels(live) if live > 0 else ([], [])
     sell_z, buy_z = _zones(live) if live > 0 else ([], [])
@@ -3047,6 +3050,170 @@ def daily_analysis(now: datetime | None = None) -> str:
     return "\n".join(L)
 
 
+def _trade_brief(s: dict, m: dict, live: float, res: list[float],
+                 sup: list[float], adx_v: float | None,
+                 struct_read: str | None, gate: dict | None = None) -> dict:
+    """WHY this trade, WHAT fires it, WHAT kills it, and how good it is.
+
+    The owner asked for the argument behind every price: a number with no
+    reason is a tip, and a tip is what this desk refuses. Every clause below is
+    a figure the desk already measured -- the frame tally, the level's touch
+    count, ADX, RSI, the R:R -- so he can disagree with a REASON instead of a
+    number he has no way to check.
+
+    `grade` is deliberately harsh. A needs all three: the frames agree, the
+    level is proven (>= 10 touches), the trend is real (ADX >= 25). The backtest
+    win rate is ~35%, so a desk that graded its own setups generously would be
+    lying to its owner -- there is no A+ on purpose.
+    """
+    d = 1 if s["direction"] == "long" else -1
+    long_side = d == 1
+    trends = m.get("trends") or {}
+    rsis = m.get("rsis") or {}
+    up = sum(1 for tf in FRAMES if trends.get(tf) == 1)
+    dn = sum(1 for tf in FRAMES if trends.get(tf) == -1)
+    agree, against = (up, dn) if long_side else (dn, up)
+    side_txt = "الصعود" if long_side else "الهبوط"
+    stop = s["stop"]
+    r15 = rsis.get("15m")
+
+    basis = s.get("basis")
+    kind = s.get("basis_kind") or "reject"
+    touches = None
+    if basis is not None:
+        with suppress(Exception):
+            b1 = bars("1h", 300)
+            tol = max(1.0, (atr(b1) or 1.0) * 0.25)
+            touches = _touches(basis, b1, tol)
+
+    # ---- WHY: the argument the price is making --------------------------
+    why: list[str] = []
+    why.append(f"الفريمات: {agree}/6 مع {side_txt}"
+               + (f" · {against}/6 ضدّك" if against else " · ولا فريم ضدّك"))
+    if kind == "break" and basis is not None:
+        why.append(f"كسر {num(basis)} بإغلاق — المستوى اللي كان حابس الحركة "
+                   "انفتح، والاتجاه صار عنده طريق")
+    elif kind == "reject" and basis is not None:
+        if touches is None:
+            t = ""
+        elif touches >= 10:
+            t = f" ({touches} لمسة — مستوى مُثبت)"
+        else:
+            t = f" ({touches} لمسة بس — مستوى جديد، مو مُثبت)"
+        why.append(f"{num(basis)} انرفض قبل{t} — السعر رجع عنه، "
+                   "فالحد يلي وقّفه لسا واقف")
+    elif kind == "market" and agree < CONFIRM_FRAMES:
+        why.append("دخول عكس الاتجاه من السعر الحالي — صيد ارتداد، مو ركوب ترند")
+    else:
+        why.append("دخول مع الاتجاه بالسعر الحالي، بلا انتظار مستوى")
+    if isinstance(adx_v, (int, float)):
+        why.append(f"ADX {adx_v:.0f} — "
+                   + ("ترند قوي" if adx_v >= 25 else
+                      "ترند ضعيف" if adx_v >= 20 else "بلا ترند"))
+    if struct_read:
+        why.append(struct_read.replace("البنية (1س): ", "البنية: "))
+    if isinstance(r15, (int, float)):
+        if long_side and r15 >= 70:
+            why.append(f"⚠️ RSI 15د {r15:.0f} — متشبّع شراء، يعني الشراء متأخر")
+        elif long_side and r15 <= 45:
+            why.append(f"RSI 15د {r15:.0f} — السعر تراجع، سعر دخول أفضل")
+        elif not long_side and r15 <= 30:
+            why.append(f"⚠️ RSI 15د {r15:.0f} — متشبّع بيع، يعني البيع متأخر")
+        elif not long_side and r15 >= 55:
+            why.append(f"RSI 15د {r15:.0f} — ارتداد لفوق، سعر بيع أفضل")
+
+    # ---- CONDITIONS: what must happen for this to be real ---------------
+    conds: list[str] = []
+    if kind == "break" and basis is not None:
+        conds.append(f"إغلاق شمعة {'فوق' if long_side else 'تحت'} "
+                     f"{num(basis)} — اللمس لحاله مو كسر")
+    elif kind == "reject" and basis is not None:
+        conds.append(f"السعر يوصل {num(basis)} ويغلق راجع "
+                     f"{'فوقه' if long_side else 'تحته'} — رفض واضح")
+        conds.append("الشمعة تكون مكتملة، مو عم تتشكّل")
+    else:
+        conds.append("الفريمات تبقى معك وقت التنفيذ")
+    if isinstance(r15, (int, float)) and long_side and r15 >= 70:
+        conds.append("الأفضل تنتظر RSI ينزل تحت 70 قبل التنفيذ")
+    if isinstance(r15, (int, float)) and not long_side and r15 <= 30:
+        conds.append("الأفضل تنتظر RSI يطلع فوق 30 قبل التنفيذ")
+    spread = (m.get("q") or {}).get("spread")
+    conds.append(f"السبريد طبيعي وقت الدخول (هلّق {num(spread)})")
+
+    # ---- INVALIDATION: what makes the idea dead -------------------------
+    inval: list[str] = [
+        f"إغلاق {'تحت' if long_side else 'فوق'} {num(stop)} — هاد الوقف، والفكرة ميتة"]
+    if basis is not None:
+        inval.append(f"إغلاق عكس الصفقة ورا {num(basis)} قبل ما تنطلق "
+                     "— الإعداد انلغى، ما تعاند")
+    if agree >= CONFIRM_FRAMES:
+        inval.append(f"الفريمات تنزل تحت {CONFIRM_FRAMES}/6 معك — الإعداد ضعف، "
+                     "ما تكبّر الحجم")
+    else:
+        inval.append(f"الفريمات تزيد ضدّك فوق {len(FRAMES) - CONFIRM_FRAMES}/6 "
+                     "— الاتجاه تثبّت ضدّ الفكرة")
+
+    # ---- GRADE ----------------------------------------------------------
+    # The frames are the FIRST word, not one of three: a setup that the tape
+    # does not lean with cannot be graded well however good its level looks.
+    # A reversal bet against 5/6 frames is a "needs proof" trade, and calling
+    # it B because the level is proven would sell the owner a story.
+    proven = bool(touches and touches >= 10)
+    trending = isinstance(adx_v, (int, float)) and adx_v >= 25
+    if agree >= 5 and proven and trending:
+        grade, grade_why = "A", "الفريمات متفقة · المستوى مُثبت · ترند قوي"
+    elif agree >= 4 and (proven or trending):
+        grade, grade_why = "B", "الفريمات معك بس شرط ناقص — إعداد مقبول، مو مثالي"
+    elif agree >= 4:
+        grade, grade_why = "B", ("الفريمات معك، بس المستوى مو مُثبت والترند مو قوي "
+                                 "— إعداد مقبول، مو مثالي")
+    else:
+        grade, grade_why = "C", (f"عكس الاتجاه ({agree}/6 معك) — إعداد بيحتاج "
+                                 "إثبات، خفّف الحجم أو اقعد برا")
+
+    # A setup you cannot reach today is a resting order, not a trade now. The
+    # grade answers "take it?", so a far entry cannot wear an A -- an A beside
+    # "بعيد 148 نقطة" would read as a green light.
+    dist_pts = abs(s["entry"] - live)
+    atr_1h = (m.get("atrs") or {}).get("1h")
+    waiting = dist_pts > 0.25 * (atr_1h or 0)
+    if waiting and grade == "A":
+        grade = "B"
+        grade_why = (f"الإعداد قوي، بس الدخول بعيد {dist_pts:.0f} نقطة — "
+                     "طلب معلّق، مو صفقة هلّق")
+
+    gates = None
+    if gate:
+        r = gate.get("readings") or {}
+        failed = set(gate.get("failed") or ())
+
+        def _num(v, dp: int, suffix: str = "") -> str:
+            return f"{v:.{dp}f}{suffix}" if isinstance(v, (int, float)) else "—"
+
+        atr_p = r.get("atr_pct")
+        gates = [
+            {"name": "ADX", "ok": "ADX" not in failed,
+             "val": _num(r.get("adx"), 0)},
+            {"name": "ATR", "ok": "ATR" not in failed,
+             "val": _num(atr_p * 100 if isinstance(atr_p, (int, float)) else None,
+                         2, "%")},
+            {"name": "MACD", "ok": "MACD" not in failed,
+             "val": _num(r.get("macd_hist"), 2)},
+            {"name": "RSI", "ok": "RSI" not in failed,
+             "val": _num(r.get("rsi"), 0)},
+        ]
+
+    # The same distance in 1h ATRs, so "far" is measured against today's
+    # volatility and not a fixed number of points.
+    dist_atr = (dist_pts / atr_1h) if isinstance(atr_1h, (int, float)) \
+        and atr_1h > 0 else None
+    return {"why": why, "conditions": conds, "invalidates": inval,
+            "grade": grade, "grade_why": grade_why, "touches": touches,
+            "r15": r15, "gates": gates,
+            "dist_pts": dist_pts, "dist_atr": dist_atr,
+            "waiting": waiting}
+
+
 def map_analysis(m: dict, live: float, res: list[float], sup: list[float],
                  plan_d: dict | None, adx_v: float | None) -> dict:
     """The analysis the owner asked for -- the SAME shape as the read I write by
@@ -3083,75 +3250,102 @@ def map_analysis(m: dict, live: float, res: list[float], sup: list[float],
     else:
         cont_tag = cnt_tag = "متوازن — بلا أفضلية"
     scen: list[dict] = []
+
+    # One structure read, shared by every brief below: the scenarios and the
+    # playbook must quote the SAME sentence about the same swings.
+    struct_read = _structure_read(*_trend_dir(trends))
+
+    # The quality gate, read ONCE on the 15m frame, so every scenario carries the
+    # same four readings and a failed gate is NAMED rather than silently ignored
+    # -- the desk refuses a trade on a failed gate, so the page must say which
+    # gate would refuse it instead of showing a priced trade with no caveat.
+    gate_by_side: dict[str, dict] = {}
+    with suppress(Exception):
+        b15g = bars("15m", 300)
+        for _sd in ("long", "short"):
+            gate_by_side[_sd] = filter_status(_sd, b15g)
+
+    def scen_add(direction: str, entry: float, basis: float | None,
+                 bkind: str, name: str, tag: str, targets: list[float],
+                 stop_level: float | None) -> None:
+        s = _sized(entry, direction, stop_level)
+        s["basis"] = basis
+        s["basis_kind"] = bkind
+        s.update(_trade_brief(s, m, live, res, sup, adx_v, struct_read,
+                              gate_by_side.get(direction)))
+        scen.append({"side": direction, "name": name, "tag": tag,
+                     "trigger": entry, "targets": targets, **s})
+
     if down:
         if sup:
-            s = _sized(sup[0] - BREAK_EPS, "short", sup[0])
-            scen.append({"side": "short", "name": "استمرار الهبوط",
-                         "tag": cont_tag,
-                         "trigger": sup[0] - BREAK_EPS,
-                         "targets": sup[1:4], **s})
-            s = _sized(live, "long", sup[0])
-            scen.append({"side": "long", "name": "ارتداد تصحيحي (قصير)",
-                         "tag": cnt_tag, "trigger": live,
-                         "targets": ([res[0]] if res else []), **s})
+            scen_add("short", sup[0] - BREAK_EPS, sup[0], "break",
+                     "استمرار الهبوط", cont_tag, sup[1:4], sup[0])
+            scen_add("long", live, None, "market",
+                     "ارتداد تصحيحي (قصير)", cnt_tag,
+                     ([res[0]] if res else []), sup[0])
         if res:
-            s = _sized(res[0] + BREAK_EPS, "long", res[0])
-            scen.append({"side": "long", "name": "انعكاس صاعد",
-                         "tag": "يحتاج إثبات",
-                         "trigger": res[0] + BREAK_EPS,
-                         "targets": res[1:4], **s})
+            scen_add("long", res[0] + BREAK_EPS, res[0], "break",
+                     "انعكاس صاعد", "يحتاج إثبات", res[1:4], res[0])
     else:
         if res:
-            s = _sized(res[0] + BREAK_EPS, "long", res[0])
-            scen.append({"side": "long", "name": "استمرار الصعود",
-                         "tag": cont_tag,
-                         "trigger": res[0] + BREAK_EPS,
-                         "targets": res[1:4], **s})
-            s = _sized(live, "short", res[0])
-            scen.append({"side": "short", "name": "ارتداد تصحيحي (قصير)",
-                         "tag": cnt_tag, "trigger": live,
-                         "targets": ([sup[0]] if sup else []), **s})
+            scen_add("long", res[0] + BREAK_EPS, res[0], "break",
+                     "استمرار الصعود", cont_tag, res[1:4], res[0])
+            scen_add("short", live, None, "market",
+                     "ارتداد تصحيحي (قصير)", cnt_tag,
+                     ([sup[0]] if sup else []), res[0])
         if sup:
-            s = _sized(sup[0] - BREAK_EPS, "short", sup[0])
-            scen.append({"side": "short", "name": "انكاس هابط",
-                         "tag": "يحتاج إثبات",
-                         "trigger": sup[0] - BREAK_EPS,
-                         "targets": sup[1:4], **s})
+            scen_add("short", sup[0] - BREAK_EPS, sup[0], "break",
+                     "انكاس هابط", "يحتاج إثبات", sup[1:4], sup[0])
 
     # --- the playbook: WHEN to sell and WHEN to buy, each priced ---
+    # Each entry also carries WHY it is a trade, the CONDITIONS that fire it and
+    # what KILLS it. The owner asked for the argument, not just a price: a
+    # number with no reason is a tip, and a tip is what this desk refuses.
     sell: list[dict] = []
     buy: list[dict] = []
 
-    def with_ladder(direction: str, entry: float, s: dict) -> dict:
+    def with_ladder(direction: str, entry: float, s: dict,
+                    basis: float | None = None,
+                    bkind: str = "reject") -> dict:
         lad = _target_ladder(direction, entry, s["stop"], res, sup,
                              s["gain_usd"])
-        return {**s, "ladder": lad} if lad else s
+        out = {**s, "ladder": lad} if lad else dict(s)
+        out["basis"] = basis
+        out["basis_kind"] = bkind
+        out.update(_trade_brief(out, m, live, res, sup, adx_v, struct_read,
+                                gate_by_side.get(direction)))
+        return out
 
     if res:
         s = _sized(res[0], "short", res[0])
         sell.append(with_ladder("short", res[0],
                                 {"kind": "بيع ارتداد (متحفّظ)",
-                                 "when": f"لمس {num(res[0])} ورفض", **s}))
+                                 "when": f"لمس {num(res[0])} ورفض", **s},
+                                basis=res[0], bkind="reject"))
     if sup:
         s = _sized(sup[0] - BREAK_EPS, "short", sup[0])
         sell.append(with_ladder("short", sup[0] - BREAK_EPS,
                                 {"kind": "بيع كسر (اختراقي) ⭐",
-                                 "when": f"كسر {num(sup[0])} بإغلاق", **s}))
+                                 "when": f"كسر {num(sup[0])} بإغلاق", **s},
+                                basis=sup[0], bkind="break"))
     if plan_d and plan_d.get("direction") == "short":
         s = _sized(live, "short", min(res) if res else None)
         sell.append(with_ladder("short", live,
                                 {"kind": "بيع فوري (مع الاتجاه)",
-                                 "when": "بالسعر الحالي", **s}))
+                                 "when": "بالسعر الحالي", **s},
+                                basis=None, bkind="market"))
     if sup:
         s = _sized(sup[0], "long", sup[0])
         buy.append(with_ladder("long", sup[0],
                                {"kind": "شراء عند الدعم",
-                                "when": f"لمس {num(sup[0])} ورفض", **s}))
+                                "when": f"لمس {num(sup[0])} ورفض", **s},
+                               basis=sup[0], bkind="reject"))
     if res:
         s = _sized(res[0] + BREAK_EPS, "long", res[0])
         buy.append(with_ladder("long", res[0] + BREAK_EPS,
                                {"kind": "شراء اختراق",
-                                "when": f"إغلاق فوق {num(res[0])}", **s}))
+                                "when": f"إغلاق فوق {num(res[0])}", **s},
+                               basis=res[0], bkind="break"))
 
     # --- the plain-spoken verdict ---
     # "بوضوح" is earned only when the frames actually agree (a direction, not a
@@ -3343,20 +3537,39 @@ def map_payload() -> dict:
     scen: list[dict] = []
     atr_1h = (m.get("atrs") or {}).get("1h")
     if live > 0:
+        _sdir, _sagree = _trend_dir(m.get("trends") or {})
+        _struct = _structure_read(_sdir, _sagree)
+
+        def _scen_brief(direction: str, entry: float, level: float | None,
+                        kind: str, s: dict) -> dict:
+            # Same argument every other priced setup carries, so a page that
+            # falls back to these (a failed analysis layer) still shows WHY.
+            # An unreachable trigger carries no price, so it carries no brief.
+            if "direction" not in s:
+                return s
+            s = dict(s, basis=level, basis_kind=kind)
+            s.update(_trade_brief(s, m, live, res, sup, adx_v=None,
+                                  struct_read=_struct))
+            return s
+
         if res:
             trig = res[0] + BREAK_EPS
             reach = _scen_is_reachable(live, trig, atr_1h)
             s = _sized(trig, "long", res[0]) if reach else {}
-            scen.append({"side": "long", "trigger": trig, "level": res[0],
-                         "next": res[1] if len(res) > 1 else None,
-                         "reachable": reach, **s})
+            scen.append(_scen_brief("long", trig, res[0], "break",
+                                    {"side": "long", "trigger": trig,
+                                     "level": res[0],
+                                     "next": res[1] if len(res) > 1 else None,
+                                     "reachable": reach, **s}))
         if sup:
             trig = sup[0] - BREAK_EPS
             reach = _scen_is_reachable(live, trig, atr_1h)
             s = _sized(trig, "short", sup[0]) if reach else {}
-            scen.append({"side": "short", "trigger": trig, "level": sup[0],
-                         "next": sup[1] if len(sup) > 1 else None,
-                         "reachable": reach, **s})
+            scen.append(_scen_brief("short", trig, sup[0], "break",
+                                    {"side": "short", "trigger": trig,
+                                     "level": sup[0],
+                                     "next": sup[1] if len(sup) > 1 else None,
+                                     "reachable": reach, **s}))
 
     # EMAs per frame -- the levels the owner reads against the price. The raw
     # bars are kept so the report below reuses them (ONE tape read per frame).
@@ -3424,6 +3637,14 @@ def map_payload() -> dict:
     with suppress(Exception):
         read = {"lines": card_full(m).split("\n"), "card": "full"}
 
+    # The DAILY report -- the thirteen numbered sections the bot sends once a
+    # day. The owner asked for it on the page, and the only honest way is to
+    # print the card's own lines: a second assembly would drift from the card
+    # the first time a section is added to one and not the other.
+    daily: dict | None = None
+    with suppress(Exception):
+        daily = {"lines": daily_analysis(m=m).split("\n")}
+
     # The scenarios the owner ARMED himself (`plans`). They live outside
     # plan()/scenarios() on purpose -- they are his levels, not the desk's --
     # so the page needs them passed explicitly or his own setups would be
@@ -3467,6 +3688,7 @@ def map_payload() -> dict:
         "news": news,
         "report": report,
         "read": read,
+        "daily": daily,
         "armed": armed,
         "clock": _clock(datetime.now(UTC)),
         "tz": TZ_LABEL,

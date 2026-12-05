@@ -6159,6 +6159,231 @@ class MapMatchesBotTest(unittest.TestCase):
             self.assertIn("&lt;img src=x", text, name)
 
 
+class TradeBriefTest(unittest.TestCase):
+    """Every priced setup must carry WHY, the CONDITIONS and what KILLS it.
+
+    The owner asked for the argument, not the number: "وين بشتري ووين ببيع
+    وشو السبب وشو الشروط". A price with no reason is a tip, so the rule is
+    structural -- a setup that cannot explain itself does not reach the page.
+
+    The grade is the part that can lie. A desk with a ~35% backtest win rate
+    that graded its own setups generously would be selling the owner a story, so
+    these tests pin the three ways it could inflate: calling a counter-trend
+    setup good because its level looks strong, calling a level "proven" on one
+    touch, and stamping an A on an entry the market cannot reach today.
+    """
+
+    def _tape(self, trends: dict | None = None) -> dict:
+        return {
+            "q": {"mid": 4100.0, "spread": 0.14, "marketState": "open",
+                  "quoteAgeSeconds": 2, "high": 4110.0, "low": 4050.0},
+            "live": 4100.0,
+            "trends": trends or {tf: 1 for tf in bot.FRAMES},
+            "rsis": {tf: 60 for tf in bot.FRAMES},
+            "atrs": {tf: 20.0 for tf in bot.FRAMES},
+            "emas": {}, "gap": {}, "filters": {},
+        }
+
+    def _brief(self, direction: str, entry: float, level: float | None,
+               kind: str, m: dict | None = None, adx: float | None = 30.0,
+               touches: int | None = 15) -> dict:
+        m = m or self._tape()
+        s = bot._sized(entry, direction, level)
+        s["basis"], s["basis_kind"] = level, kind
+        with unittest.mock.patch.object(bot, "_touches", return_value=touches), \
+             unittest.mock.patch.object(bot, "bars",
+                                        return_value=[{"open": 1.0, "high": 2.0,
+                                                       "low": 0.5, "close": 1.5}]):
+            return bot._trade_brief(s, m, m["live"], [4110.0], [4050.0], adx,
+                                    "البنية (1س): قمم وقيعان صاعدة 🟢")
+
+    def test_every_brief_carries_why_conditions_and_invalidations(self):
+        b = self._brief("long", 4100.0, 4050.0, "reject")
+        for key in ("why", "conditions", "invalidates"):
+            self.assertIsInstance(b[key], list, key)
+            self.assertTrue(b[key], key)
+        # A blank string in one of these lists is a card printing an empty
+        # bullet -- the owner reads that as "the desk has nothing to say".
+        for key in ("why", "conditions", "invalidates"):
+            for line in b[key]:
+                self.assertTrue(line.strip(), key)
+
+    def test_the_stop_appears_in_the_invalidation(self):
+        # The one line the owner must never have to look for: what ends it.
+        b = self._brief("long", 4100.0, 4050.0, "reject")
+        stop = bot.num(bot._sized(4100.0, "long", 4050.0)["stop"])
+        self.assertTrue(any(stop in x for x in b["invalidates"]), b["invalidates"])
+
+    def test_a_counter_trend_setup_cannot_grade_above_c(self):
+        # 0/6 frames agree and the level is perfect: the tape does not lean this
+        # way, so the setup is a bet against it. Grading it B because the level
+        # is proven would tell the owner the desk likes a trade it does not.
+        down = {tf: -1 for tf in bot.FRAMES}
+        b = self._brief("long", 4100.0, 4050.0, "reject",
+                        m=self._tape(down), touches=50)
+        self.assertEqual(b["grade"], "C")
+
+    def test_an_aligned_setup_with_a_proven_level_and_a_trend_grades_a(self):
+        # The one combination that earns an A -- so the A means something.
+        b = self._brief("long", 4100.0, 4050.0, "reject", adx=30.0, touches=50)
+        self.assertEqual(b["grade"], "A")
+
+    def test_an_unreachable_entry_cannot_wear_an_a(self):
+        # A perfect setup 148 points away is a resting order, not a trade now.
+        # The grade answers "take it?", so an A beside "بعيد 148 نقطة" reads as
+        # a green light the market cannot honour.
+        b = self._brief("long", 3950.0, 3900.0, "reject", adx=30.0, touches=50)
+        self.assertGreater(b["dist_pts"], 50)
+        self.assertTrue(b["waiting"])
+        self.assertEqual(b["grade"], "B")
+        self.assertIn("معلّق", b["grade_why"])
+
+    def test_a_level_touched_once_is_never_called_proven(self):
+        # One touch is a new level, not a wall. The line must SAY that -- "new,
+        # not proven" -- because crediting the setup with strength the tape has
+        # not shown is how a weak level starts reading like a wall.
+        b = self._brief("long", 4100.0, 4050.0, "reject", touches=1)
+        line = next(x for x in b["why"] if "انرفض" in x)
+        self.assertIn("جديد", line)
+        self.assertIn("مو مُثبت", line)
+        # And the grade must not have been paid for it: a one-touch level is not
+        # `proven`, so the setup cannot reach the A combination.
+        self.assertNotEqual(b["grade"], "A")
+
+    def test_a_level_touched_many_times_is_called_proven(self):
+        b = self._brief("long", 4100.0, 4050.0, "reject", touches=54)
+        line = next(x for x in b["why"] if "انرفض" in x)
+        self.assertIn("مُثبت", line)
+        self.assertNotIn("مو مُثبت", line)
+
+    def test_the_overbought_warning_names_the_side_it_affects(self):
+        # Buying into RSI 76 is late; SELLING into RSI 76 is early. One warning
+        # printed for both sides would be wrong for one of them.
+        m = self._tape()
+        m["rsis"] = {tf: 76 for tf in bot.FRAMES}
+        long_b = self._brief("long", 4100.0, 4050.0, "reject", m=m)
+        short_b = self._brief("short", 4100.0, 4110.0, "reject", m=m)
+        self.assertTrue(any("متشبّع شراء" in x for x in long_b["why"]))
+        self.assertFalse(any("متشبّع شراء" in x for x in short_b["why"]))
+
+
+class ScenariosCarryBriefTest(unittest.TestCase):
+    """The scenarios the page prints carry the same argument the playbook does.
+
+    The page has two paths to a priced setup -- map_payload's own `scenarios`
+    and map_analysis's named ones -- and the owner reads both. A brief attached
+    to one and not the other is a page that explains half its trades.
+    """
+
+    def test_the_named_scenarios_carry_why_and_conditions(self):
+        with FakeFeed(mid=4100.0):
+            m = bot.read_market()
+            res, sup = bot._levels(m["live"])
+            a = bot.map_analysis(m, m["live"], res, sup, bot.plan(m), 30.0)
+        self.assertTrue(a["scenarios"])
+        for s in a["scenarios"]:
+            self.assertTrue(s["why"], s["name"])
+            self.assertTrue(s["conditions"], s["name"])
+            self.assertTrue(s["invalidates"], s["name"])
+            self.assertIn(s["grade"], ("A", "B", "C"), s["name"])
+
+    def test_the_playbook_carries_why_and_conditions(self):
+        with FakeFeed(mid=4100.0):
+            m = bot.read_market()
+            res, sup = bot._levels(m["live"])
+            a = bot.map_analysis(m, m["live"], res, sup, bot.plan(m), 30.0)
+        self.assertTrue(a["sell"] or a["buy"])
+        for row in a["sell"] + a["buy"]:
+            self.assertTrue(row["why"], row["kind"])
+            self.assertTrue(row["conditions"], row["kind"])
+            self.assertTrue(row["invalidates"], row["kind"])
+            self.assertIsNotNone(row["gates"], row["kind"])
+
+    def test_an_unpriced_scenario_is_never_handed_a_brief(self):
+        # A trigger too far to reach is emitted unpriced, and a brief reads
+        # entry/stop -- so it must be skipped, not fed an empty dict.
+        with FakeFeed(mid=4100.0), unittest.mock.patch.object(
+                bot, "SCEN_MAX_ATR", 0.01):
+            page = bot.map_payload()
+        for s in page["scenarios"]:
+            if s.get("reachable") is False:
+                self.assertNotIn("stop", s)
+                self.assertNotIn("why", s)
+
+
+class MapShowsDailyReportTest(unittest.TestCase):
+    """The page carries the daily report the bot sends -- verbatim.
+
+    The owner asked for "نفس التحليل اليومي تبع البوت" on the map. A second
+    assembly of the thirteen sections would drift the first time a section is
+    added to one and not the other, so the page prints the card's own lines.
+    """
+
+    def test_the_daily_report_reaches_the_page(self):
+        with FakeFeed(mid=4100.0):
+            page = bot.map_payload()
+        self.assertIsNotNone(page["daily"])
+        text = "\n".join(page["daily"]["lines"])
+        for section in ("التحليل اليومي", "ملاحظة الصدق", "فيبوناتشي",
+                        "الدايفرجنس", "السيناريوهات"):
+            self.assertIn(section, text, section)
+
+    def test_the_page_daily_text_is_the_card_text(self):
+        # Not "similar" -- the same lines. If these diverge, one of them is a
+        # second report and the owner is reading two truths.
+        with FakeFeed(mid=4100.0):
+            page = bot.map_payload()
+            card = bot.daily_analysis()
+        self.assertEqual("\n".join(page["daily"]["lines"]), card)
+
+    def test_the_daily_report_is_built_from_the_tape_already_read(self):
+        # map_payload reads the tape once; handing it to daily_analysis keeps
+        # that promise. A second read here is a second truth on a moving market.
+        with FakeFeed(mid=4100.0):
+            m = bot.read_market()
+            with unittest.mock.patch.object(bot, "read_market",
+                                            side_effect=AssertionError("re-read")):
+                text = bot.daily_analysis(m=m)
+        self.assertIn("التحليل اليومي", text)
+        self.assertIn(bot.num(m["live"]), text)
+
+    def test_the_page_has_a_slot_for_the_daily_report(self):
+        html = (pathlib.Path(bot.__file__).parent / "map.html").read_text()
+        self.assertIn('id="daily-body"', html)
+        self.assertIn("renderDaily(d.daily)", html)
+        self.assertIn('"daily-body"', html)
+
+
+class MapTradeCardTest(unittest.TestCase):
+    """The page's trade card prints the brief, and escapes what it prints.
+
+    The brief is engine text with numbers formatted into it, so it is ours --
+    but the page still routes it through esc(), because "ours today" is how a
+    free-text field gets added tomorrow.
+    """
+
+    def test_the_page_prints_the_three_brief_sections(self):
+        html = (pathlib.Path(bot.__file__).parent / "map.html").read_text()
+        for marker in ("ليش هالصفقة", "الشروط", "شو يلغيها"):
+            self.assertIn(marker, html, marker)
+
+    def test_the_brief_text_is_escaped_before_it_reaches_innerHTML(self):
+        html = (pathlib.Path(bot.__file__).parent / "map.html").read_text()
+        self.assertIn("esc(x)", html)
+        self.assertIn("esc(s.grade_why)", html)
+        self.assertIn("esc(s.name)", html)
+
+    def test_the_scenarios_and_the_playbook_share_one_renderer(self):
+        # Two renderers would let the same setup print two different ways on
+        # one page -- the exact drift the one-engine rule exists to prevent.
+        html = (pathlib.Path(bot.__file__).parent / "map.html").read_text()
+        self.assertIn("function tradeCard(", html)
+        self.assertEqual(html.count("function tradeCard("), 1)
+        self.assertIn("tradeCard(s, {title:", html)
+        self.assertIn("tradeCard(s, {title: `•", html)
+
+
+
 class BarsCacheTest(unittest.TestCase):
     """The candle cache is a speed fix, so it must never be a correctness fix.
 
