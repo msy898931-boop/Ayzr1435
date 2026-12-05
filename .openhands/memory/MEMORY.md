@@ -1,3 +1,22 @@
+## PWA: the map is the app (2026-12-04)
+
+- ⭐ **The map page is now an installable app** (owner: "make THIS the app").
+  `manifest.webmanifest` (start_url /map, standalone, portrait, RTL, dark) +
+  `icons/` (4 PNGs) + `sw.js`. NOT a Play Store listing — that was explained
+  and declined (25$, identity on the page, WebView-spam rejection).
+- ⭐ **No PIL on the free plan → `tools/make_icons.py` writes PNG by hand**
+  (RGBA rows + zlib + struct chunks). Never rewrite it with PIL.
+- ⭐ **The worker must never pre-cache `/map`** — at install the caller is
+  logged out, so it would cache the 302→/login and pin the app on the login
+  page forever. Pre-cache icons+manifest only; cache the page after a real load.
+- ⭐ **Never cache a number.** /map.json, /chart.json, /price, /login, /gate,
+  /health are excluded; offline says "no connection" instead of a stale price.
+- Gate lets manifest/sw/icons through (a launcher fetches them before login,
+  they carry no numbers); `/map` still needs the cookie. Icon route is an
+  allow-list of 4 names — `/icons/../../app.py` is 404.
+- Suite 504. Commit `b3ad873`. Live: 6 assets 200 with right MIME, /map 302
+  and /map.json 401 without a cookie, 200/200 with one.
+
 ## The gate: friends read the desk, the world does not (2026-12-04)
 
 - ⭐ **The desk was PUBLIC until now.** `/map`, `/map.json`, `/chart.json`,
