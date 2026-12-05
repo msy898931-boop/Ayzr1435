@@ -2,8 +2,17 @@
 <html lang="ar" dir="rtl">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>خريطة XAUUSD — لحظية</title>
+<meta name="description" content="خريطة XAUUSD اللحظية: المستويات، الفيبو، السيناريوهات، والاتجاه.">
+<meta name="theme-color" content="#0b0f14">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="MarketDesk">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -484,6 +493,15 @@ setInterval(tick, 3600000);
 setInterval(chartTick, 3600000);
 setInterval(reportTick, 300000);
 setInterval(priceTick, 5000);
+
+// Register the service worker so the icon opens even with no signal. It only
+// ever caches the page shell and the icons -- never a number -- so a stale
+// price can never be shown as if it were live.
+if ('serviceWorker' in navigator) {
+  addEventListener('load', () => {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  });
+}
 </script>
 </body>
 </html>

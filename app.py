@@ -47,6 +47,13 @@ PRICE_CACHE_S = 2    # the price is one light call; let it feel near-instant
 MAP_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "map.html")
 COMPARE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "comparison.html")
 GATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gate.html")
+MANIFEST_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "manifest.webmanifest")
+SW_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sw.js")
+ICON_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons")
+# An allow-list, not a path join: a crafted name must never escape the folder.
+ICONS = {"icon-192.png", "icon-512.png", "icon-maskable-512.png",
+         "apple-touch-icon.png"}
 
 # THE GATE. The owner wants his friends to read the desk from a phone, and one
 # shared password is what he chose. So the page is no longer public: without a
@@ -219,15 +226,23 @@ class Health(BaseHTTPRequestHandler):
         self._send(401, {"error": "login required"})
 
     def _allowed(self, path: str) -> bool:
-        """Everything is private except the login page, the login call and health.
+        """Everything is private except the login page, the login call, health
+        and the app's own assets.
 
         `/health` stays open on purpose: Render polls it to decide whether the
         deploy is alive, and the owner uses it to prove from outside that a
         deploy landed. It exposes counts and flags, never a level or a price.
+
+        The manifest, the worker and the icons are open too, and that is safe:
+        they are identical for a stranger and a member -- a name, three colours
+        and four PNGs. `/map` itself is NOT open: it is the page with the money
+        on it, and it still needs the cookie.
         """
         if not GATE_PASSWORD:
             return True   # no password set: behave exactly as before
-        return path in ("/login", "/health")
+        if path in ("/login", "/health", "/manifest.webmanifest", "/sw.js"):
+            return True
+        return path.startswith("/icons/")
 
     def do_POST(self) -> None:  # noqa: N802 - http.server API
         path = self.path.split("?")[0].rstrip("/") or "/"
@@ -292,6 +307,36 @@ class Health(BaseHTTPRequestHandler):
                     self._send_raw(200, "text/html; charset=utf-8", fh.read())
             except Exception as exc:  # noqa: BLE001
                 self._send(500, {"error": f"map page missing: {exc}"})
+            return
+        if path == "/manifest.webmanifest":
+            try:
+                with open(MANIFEST_PATH, "rb") as fh:
+                    self._send_raw(200, "application/manifest+json; charset=utf-8",
+                                   fh.read())
+            except Exception as exc:  # noqa: BLE001
+                self._send(404, {"error": f"manifest missing: {exc}"})
+            return
+        if path == "/sw.js":
+            # The worker must be same-origin and must not be cached by the
+            # browser, or a fix to it would never reach an installed app.
+            try:
+                with open(SW_PATH, "rb") as fh:
+                    self._send_raw(200, "text/javascript; charset=utf-8",
+                                   fh.read(), {"Service-Worker-Allowed": "/"})
+            except Exception as exc:  # noqa: BLE001
+                self._send(404, {"error": f"sw missing: {exc}"})
+            return
+        if path.startswith("/icons/"):
+            name = path[len("/icons/"):]
+            if name in ICONS:
+                try:
+                    with open(os.path.join(ICON_DIR, name), "rb") as fh:
+                        self._send_raw(200, "image/png", fh.read(),
+                                       {"Cache-Control": "public, max-age=86400"})
+                except Exception as exc:  # noqa: BLE001
+                    self._send(404, {"error": f"icon missing: {exc}"})
+                return
+            self._send(404, {"error": "no such icon"})
             return
         if path in ("/compare", "/comparison"):
             # The three-way comparison page: bot vs map vs the analyst's read.

@@ -197,6 +197,64 @@ class GateTest(_Base):
         self.assertEqual(code, 400)
 
 
+class AppAssetTest(_Base):
+    """The installable-app files must be reachable, and must not become a hole.
+
+    A launcher fetches the manifest and the icons BEFORE the user has logged
+    in, so they cannot sit behind the gate. They carry no numbers, so that is
+    safe -- and /map must still be closed, which the last test pins.
+    """
+
+    def test_the_manifest_is_served_without_a_cookie(self):
+        code, headers, body = self.get("/manifest.webmanifest")
+        self.assertEqual(code, 200)
+        self.assertIn("manifest", headers.get("Content-Type", ""))
+        data = json.loads(body)
+        self.assertEqual(data["start_url"], "/map")
+        self.assertEqual(data["display"], "standalone")
+        self.assertEqual(data["dir"], "rtl")
+        sizes = {i["sizes"] for i in data["icons"]}
+        self.assertIn("512x512", sizes)
+        self.assertTrue(any(i.get("purpose") == "maskable"
+                            for i in data["icons"]))
+
+    def test_the_worker_is_served_and_scoped_to_root(self):
+        code, headers, body = self.get("/sw.js")
+        self.assertEqual(code, 200)
+        self.assertIn("javascript", headers.get("Content-Type", ""))
+        self.assertEqual(headers.get("Service-Worker-Allowed"), "/")
+        self.assertIn(b"addEventListener", body)
+
+    def test_every_declared_icon_is_a_real_png(self):
+        _, _, body = self.get("/manifest.webmanifest")
+        for icon in json.loads(body)["icons"]:
+            code, headers, raw = self.get(icon["src"])
+            self.assertEqual(code, 200, icon["src"])
+            self.assertEqual(headers.get("Content-Type"), "image/png")
+            self.assertTrue(raw.startswith(b"\x89PNG\r\n\x1a\n"), icon["src"])
+            width = int.from_bytes(raw[16:20], "big")
+            height = int.from_bytes(raw[20:24], "big")
+            self.assertEqual(f"{width}x{height}", icon["sizes"], icon["src"])
+
+    def test_an_unknown_icon_is_404_not_a_file_read(self):
+        for bad in ("/icons/nope.png", "/icons/../../app.py",
+                    "/icons/..%2f..%2fapp.py"):
+            code, _, _ = self.get(bad)
+            self.assertIn(code, (401, 404), bad)
+
+    def test_the_map_still_needs_the_cookie_even_though_assets_do_not(self):
+        self.assertEqual(self.get("/map", accept="text/html")[0], 302)
+        self.assertEqual(self.get("/map.json")[0], 401)
+
+    def test_the_worker_never_caches_a_price(self):
+        _, _, body = self.get("/sw.js")
+        js = body.decode()
+        # Every number route must be excluded from the cache path.
+        for route in ("/map.json", "/chart.json", "/price", "/login", "/gate"):
+            self.assertIn(route, js)
+        self.assertNotIn("'/map',\n", js)   # the shell must not pre-cache /map
+
+
 class NoPasswordTest(unittest.TestCase):
     """With no password configured the desk behaves exactly as it did before,
     so an owner who has not set one is never locked out of his own page."""
