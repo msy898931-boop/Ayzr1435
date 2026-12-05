@@ -140,6 +140,14 @@
   <h2>🎬 السيناريوهات</h2>
   <div id="scen">—</div>
 
+  <h2>🎯 السيناريوهات المسلّحة — اللي أنا نصّبتها</h2>
+  <div id="armed" class="muted">—</div>
+
+  <h2>🧠 قراءتي للسوق — نفس كرت البوت حرفياً</h2>
+  <div class="card">
+    <div id="read-body" class="muted">—</div>
+  </div>
+
   <h2>🥇 تحليلي المستقل — نفس تقرير البوت حرفياً</h2>
   <div class="card">
     <div id="rpt-body" class="muted">—</div>
@@ -165,6 +173,12 @@
 </div>
 <script>
 const F = v => v==null ? "—" : (Math.round(v*100)/100).toLocaleString("en-US");
+// Free text on this page (a plan's label the owner typed, a headline from a
+// third-party feed) reaches innerHTML, so it is escaped first. The server-side
+// cards escape theirs; a page that did not would run it -- escaping on one
+// surface and not the other is the same bug with a different name.
+const esc = s => String(s).replace(/[&<>"]/g, c =>
+  ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const P = v => v==null ? "—" : (v>0?"+":"") + (Math.round(v*10)/10);
 const T = { "1d":"1د","4h":"4س","1h":"1س","30m":"30د","15m":"15د","5m":"5د" };
 const trendCell = t => t==1?'<span class="sup">صاعد ▲</span>':(t==-1?'<span class="res">هابط ▼</span>':'<span class="muted">عرضي ●</span>');
@@ -224,7 +238,7 @@ function render(d){
   document.getElementById("liq").innerHTML =
     "فوق: " + ((lq.above||[]).map(F).join(" · ")||"—") + "<br>تحت: " + ((lq.below||[]).map(F).join(" · ")||"—");
   document.getElementById("news").innerHTML = (d.news||[]).length
-    ? d.news.map(n=>`• ${n.tag} ${n.title}${n.when?` <span class="muted">(${n.when})</span>`:""}`).join("<br>")
+    ? d.news.map(n=>`• ${esc(n.tag)} ${esc(n.title)}${n.when?` <span class="muted">(${esc(n.when)})</span>`:""}`).join("<br>")
     : "— ما في أخبار";
 
   document.getElementById("scen").innerHTML = (d.scenarios||[]).map(s=>{
@@ -269,6 +283,24 @@ function render(d){
       ? `<div class="warn" style="margin-top:16px"><b>⚠️ ملاحظة الصدق:</b> ${a.honesty}</div>` : "";
   }
 
+  // The owner's ARMED scenarios: his own levels, shown as a list of cards.
+  // They are separate from plan()/scenarios() because they are HIS, and the
+  // page must show them or the setups he installed would be invisible here.
+  const armed = d.armed || [];
+  document.getElementById("armed").innerHTML = armed.length
+    ? `<div class="muted" style="margin-bottom:8px">البوت بيراقب هدول وبيبعت لحظة ما ينطلقو.</div>` +
+      armed.map(p=>{
+        const isLong = p.direction === "long";
+        const kindTxt = p.kind === "break" ? "كسر بإغلاق" : "فيتل وارتجاع";
+        return `<div class="sc ${isLong?'long':'short'}" style="margin-bottom:10px">
+          <h3>${p.n}. ${isLong?"🟢 شراء":"🔴 بيع"} · ${kindTxt} عند ${F(p.level)}</h3>
+          ${p.label?`<div class="kv muted">${esc(p.label)}</div>`:""}
+          ${(p.targets&&p.targets.length)?`<div class="kv"><b>🎯 الأهداف:</b> ${p.targets.map(F).join(" ← ")}</div>`:""}
+          ${(p.conf||p.size)?`<div class="kv muted">${[p.conf?`الثقة ${esc(p.conf)}`:"",p.size?`الحجم ${esc(p.size)}`:""].filter(Boolean).join(" · ")}</div>`:""}
+        </div>`;
+      }).join("")
+    : `<div class="muted">ما في ولا سيناريو مسلّح هلّق.</div>`;
+
   const ins = d.insights || [];
   document.getElementById("insights").innerHTML = ins.length
     ? ins.map(i=>{
@@ -298,6 +330,7 @@ function render(d){
   // The full report -- the SAME engine the bot's "التحليل التفصيلي" card reads,
   // straight from map.json's report key. One report, two views.
   renderReport(d.report);
+  renderRead(d.read);
 }
 
 function renderReport(r){
@@ -308,6 +341,17 @@ function renderReport(r){
   // because there is one text.
   const el = document.getElementById("rpt-body");
   if (!r || !r.lines || !r.lines.length){ el.textContent = "— ما في تقرير هلّق"; return; }
+  el.classList.remove("muted");
+  el.innerHTML = r.lines.join("<br>");
+}
+
+function renderRead(r){
+  // Same rule as the report, one level deeper: this is the "قراءتي للسوق"
+  // card -- the stance, the priced entries, the pivots, the honest win rate --
+  // built on the server and printed verbatim. If the page rendered its own
+  // summary instead, it would be a second, shallower view of the same tape.
+  const el = document.getElementById("read-body");
+  if (!r || !r.lines || !r.lines.length){ el.textContent = "— ما في قراءة هلّق"; return; }
   el.classList.remove("muted");
   el.innerHTML = r.lines.join("<br>");
 }
@@ -324,7 +368,11 @@ async function tick(){
 async function reportTick(){
   try {
     const r = await fetch("map.json?_=" + Date.now());
-    if (r.ok) renderReport((await r.json()).report);
+    if (r.ok) {
+      const d = await r.json();
+      renderReport(d.report);
+      renderRead(d.read);
+    }
   } catch(e){}
 }
 

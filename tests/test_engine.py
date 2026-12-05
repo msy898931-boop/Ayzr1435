@@ -6022,5 +6022,214 @@ class MultiAssetTest(unittest.TestCase):
             self.assertEqual(bot.action_for(word), action, word)
 
 
+class MapMatchesBotTest(unittest.TestCase):
+    """The page must not be a SHALLOWER view than the bot.
+
+    The owner pointed at the map and asked for everything the bot sends. The
+    trap is subtle: a page that renders its own summary of the same tape looks
+    fine and drifts, because the card gains a section and the page never does.
+    So the rule is structural -- the page prints the CARD'S OWN LINES, built by
+    the card's own function -- and these tests pin that rule.
+    """
+
+    def setUp(self) -> None:
+        # Plans are a module global seeded from the env; a test that installs
+        # them must put the previous tuple back or the next test sees them.
+        self._saved_plans = bot.PLANS
+        bot.PLANS = (
+            {"id": "p1", "kind": "reject", "level": 3790.63, "direction": "long",
+             "targets": [3796.72, 3832.31], "label": "س1", "conf": "عالية",
+             "size": "0.01", "why": ""},
+            {"id": "p2", "kind": "break", "level": 3796.72, "direction": "short",
+             "targets": [3781.03, 3770.13], "label": "س4", "conf": "",
+             "size": "", "why": ""},
+        )
+
+    def tearDown(self) -> None:
+        bot.PLANS = self._saved_plans
+
+    def test_the_page_prints_the_very_lines_the_card_builds(self):
+        # One tape, read once: the page must hand card_full the SAME dict it
+        # built its own numbers from, or the two disagree on the live bar.
+        with FakeFeed(mid=4100.0):
+            m = bot.read_market()
+            page = bot.map_payload()
+            card = bot.card_full(m)
+        self.assertEqual(page["read"]["lines"], card.split("\n"))
+
+    def test_the_read_carries_what_the_report_does_not(self):
+        with FakeFeed(mid=4100.0):
+            page = bot.map_payload()
+        text = "\n".join(page["read"]["lines"])
+        # The sections that live only in the full card -- the report has none of
+        # them, and losing any one is how the page became shallower. "القمم
+        # والقيعان" is NOT here on purpose: it prints only when there are swings
+        # to name, and a flat tape legitimately has none (a section that always
+        # appears would be decoration, not a read).
+        for section in ("موقفي", "خطتي", "نسبة الفوز", "كلمة صريحة"):
+            self.assertIn(section, text, section)
+
+    def test_the_pivots_block_reaches_the_page_when_there_are_swings(self):
+        # The swings block is conditional: _swing_lines drops every pivot that
+        # is already named as a level, so a flat or already-mapped tape prints
+        # nothing there. Pivot DETECTION has its own tests; what this pins is
+        # the WIRING -- a block the card prints must not be lost on the way to
+        # the page, which is exactly how the page got shallower before.
+        marker = "  <b>1س — قيعان تحت:</b> 4,050.00 · 4,040.00"
+        with FakeFeed(mid=4100.0), unittest.mock.patch.object(
+                bot, "_swing_lines", return_value=[marker]):
+            page = bot.map_payload()
+        text = "\n".join(page["read"]["lines"])
+        self.assertIn("القمم والقيعان", text)
+        self.assertIn(marker, text)
+
+    def test_the_armed_plans_reach_the_page(self):
+        # plan() and scenarios() deliberately ignore the owner's own levels, so
+        # without an explicit pass-through his installed setups are invisible
+        # on the page he shows his friends.
+        with FakeFeed(mid=4100.0):
+            page = bot.map_payload()
+        armed = page["armed"]
+        self.assertEqual(len(armed), 2)
+        self.assertEqual(armed[0]["level"], 3790.63)
+        self.assertEqual(armed[0]["direction"], "long")
+        self.assertEqual(armed[0]["label"], "س1")
+        self.assertEqual(armed[0]["targets"], [3796.72, 3832.31])
+        self.assertEqual(armed[1]["kind"], "break")
+        self.assertEqual([a["n"] for a in armed], [1, 2])
+
+    def test_an_empty_plan_list_is_an_empty_list_not_a_crash(self):
+        bot.PLANS = ()
+        with FakeFeed(mid=4100.0):
+            page = bot.map_payload()
+        self.assertEqual(page["armed"], [])
+
+    def test_the_page_still_answers_when_the_card_raises(self):
+        # Every sub-read on the page is guarded: a dead section must degrade to
+        # nothing, never blank the whole page for the owner's friends.
+        with FakeFeed(mid=4100.0), unittest.mock.patch.object(
+                bot, "card_full", side_effect=RuntimeError("boom")):
+            page = bot.map_payload()
+        self.assertIsNone(page["read"])
+        self.assertIn("live", page)          # the page still has its price
+
+    def test_the_page_and_the_card_agree_on_the_price(self):
+        with FakeFeed(mid=4100.0):
+            m = bot.read_market()
+            page = bot.map_payload()
+            card = bot.card_full(m)
+        self.assertIn(bot.num(page["live"]), card)
+
+    def test_a_plan_label_is_escaped_on_both_surfaces(self):
+        # The label is free text the owner typed, and it reaches innerHTML on
+        # the page. The card escapes it server-side; a page that printed it raw
+        # would run it -- one surface escaping is not the rule, both are.
+        bot.PLANS = ({"id": "x", "kind": "break", "level": 3800.0,
+                      "direction": "long", "targets": [], "conf": "", "size": "",
+                      "label": "<script>alert(1)</script>", "why": ""},)
+        html = (pathlib.Path(bot.__file__).parent / "map.html").read_text()
+        # The renderer must route the label through esc(), not interpolate it.
+        self.assertIn("esc(p.label)", html)
+        self.assertIn("esc(p.conf)", html)
+        self.assertIn("esc(p.size)", html)
+        self.assertNotIn("${p.label}</div>", html)
+        # The news block is the OTHER free-text surface on the page, and its
+        # text comes from a third-party feed -- escaping one and not the other
+        # is the same bug with a different name.
+        self.assertIn("esc(n.title)", html)
+        self.assertIn("esc(n.when)", html)
+        with FakeFeed(mid=4100.0):
+            page = bot.map_payload()
+        self.assertEqual(page["armed"][0]["label"], "<script>alert(1)</script>")
+
+    def test_a_news_headline_is_escaped_on_every_card_that_prints_it(self):
+        # Headlines come from a third-party RSS feed, so their text is not ours
+        # to trust. Three cards print them and all three must escape: the tag,
+        # the title AND the timestamp -- the stamp is the field that was raw.
+        hostile = ("🔥", "<img src=x onerror=alert(1)>", "<b>00:00</b>")
+        cards = {}
+        with FakeFeed(mid=4100.0), unittest.mock.patch.object(
+                bot, "_news_items_merged", return_value=[hostile]):
+            cards["full"] = bot.card_full(bot.read_market())
+            cards["news"] = bot.card_news()
+            cards["read"] = "\n".join(bot.map_payload()["read"]["lines"])
+        for name, text in cards.items():
+            self.assertNotIn("<img src=x", text, name)
+            self.assertNotIn("<b>00:00</b>", text, name)
+            self.assertIn("&lt;img src=x", text, name)
+
+
+class BarsCacheTest(unittest.TestCase):
+    """The candle cache is a speed fix, so it must never be a correctness fix.
+
+    The page reads the same frame at several depths in one load; without a cache
+    each depth is its own HTTPS round-trip. Two rules make it safe: the PRICE is
+    never cached (a stale price is a wrong price), and a cache hit may never
+    return fewer bars than the caller asked for.
+    """
+
+    def setUp(self) -> None:
+        self._saved = (bot._get, dict(bot._BARS_CACHE))
+        bot._BARS_CACHE.clear()
+
+    def tearDown(self) -> None:
+        bot._get = self._saved[0]
+        bot._BARS_CACHE.clear()
+        bot._BARS_CACHE.update(self._saved[1])
+
+    def _fake(self, n=300):
+        calls = []
+
+        def _get(url, *a, **k):
+            calls.append(url)
+            bars = [{"openTime": f"2026-11-07T00:{i:02d}:00Z", "open": 1.0,
+                     "high": 2.0, "low": 0.5, "close": 1.5, "isOpen": False}
+                    for i in range(n)]
+            return {"bars": bars}
+        bot._get = _get
+        return calls
+
+    def test_a_shallow_read_is_served_from_the_deep_one(self):
+        calls = self._fake()
+        bot.bars("1h", 300)
+        got = bot.bars("1h", 150)
+        self.assertEqual(len(calls), 1, "the 150-bar read went back to the wire")
+        self.assertEqual(len(got), 150)
+        self.assertEqual(got[-1], bot.bars("1h", 300)[-1])
+
+    def test_a_deeper_read_refetches_instead_of_truncating(self):
+        # A cached 300-bar frame must NOT answer a 500-bar request with 300:
+        # that is a quiet truncation, and every level built on it would be
+        # computed over a shorter window than the caller asked for.
+        calls = self._fake(n=300)
+        bot.bars("1h", 300)
+        bot.bars("1h", 500)
+        self.assertEqual(len(calls), 2, "the deeper read must go to the wire")
+        self.assertIn("limit=500", calls[1])
+
+    def test_the_cache_expires(self):
+        calls = self._fake()
+        saved_ttl = bot.BARS_TTL
+        try:
+            bot.BARS_TTL = 0.0
+            bot.bars("1h", 300)
+            bot.bars("1h", 300)
+        finally:
+            bot.BARS_TTL = saved_ttl
+        self.assertEqual(len(calls), 2, "a zero TTL must not be cached")
+
+    def test_the_price_is_never_cached(self):
+        # quote() must hit the wire every time: a cached price is a wrong price.
+        calls = []
+
+        def _get(url, *a, **k):
+            calls.append(url)
+            return {"mid": 4100.0, "marketState": "open"}
+        bot._get = _get
+        bot.quote()
+        bot.quote()
+        self.assertEqual(len(calls), 2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

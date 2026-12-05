@@ -1295,10 +1295,34 @@ def quote() -> dict:
     return _get(f"{BIQUOTE}/api/{SYMBOL}")
 
 
+# Short-lived candle cache. The map page is served by a ThreadingHTTPServer, so
+# two readers can touch this at once: the lock is not optional.
+BARS_TTL = 5.0
+_BARS_CACHE: dict[str, tuple[float, int, list[dict]]] = {}
+_BARS_LOCK = threading.Lock()
+
+
 def bars(tf: str, limit: int = 300) -> list[dict]:
-    b = _get(f"{BIQUOTE}/api/{SYMBOL}/ohlc?interval={tf}&limit={limit}")
-    out = b.get("bars") or []
-    return sorted(out, key=lambda x: x["openTime"])
+    # A candle frame is cached for a few seconds because ONE page load reads it
+    # many times (a single map read asks for 1h at three different depths), and
+    # every read is an HTTPS round-trip: the page went from 24s to ~4s. The key
+    # is the FRAME, not (frame, depth) -- the deepest fetch already contains
+    # every shorter one, so a request for 150 bars is served from the cached
+    # 300 instead of going back to the wire. The TTL stays short on purpose: a
+    # closed bar only changes on its own boundary, so a few seconds cannot move
+    # a level -- while the QUOTE (the price) is never cached at all.
+    now = time.monotonic()
+    with _BARS_LOCK:
+        hit = _BARS_CACHE.get(tf)
+        fresh = hit if hit is not None and now - hit[0] < BARS_TTL else None
+        if fresh is not None and fresh[1] >= limit:
+            return fresh[2][-limit:]
+        depth = max(limit, fresh[1]) if fresh is not None else limit
+    b = _get(f"{BIQUOTE}/api/{SYMBOL}/ohlc?interval={tf}&limit={depth}")
+    out = sorted((b.get("bars") or []), key=lambda x: x["openTime"])
+    with _BARS_LOCK:
+        _BARS_CACHE[tf] = (now, depth, out)
+    return out[-limit:]
 
 
 TF_SECONDS = {"1m": 60, "5m": 300, "15m": 900, "30m": 1800,
@@ -3007,8 +3031,8 @@ def daily_analysis(now: datetime | None = None) -> str:
             if key in seen_t:
                 continue
             seen_t.add(key)
-            stamp = f" <i>({when})</i>" if when else ""
-            L.append(f"  {tag} {esc(str(title)[:100])}{stamp}")
+            stamp = f" <i>({esc(str(when))})</i>" if when else ""
+            L.append(f"  {esc(str(tag))} {esc(str(title)[:100])}{stamp}")
         nl = _news_context(_trend_side(m))
         if nl:
             L.append(f"  {nl}")
@@ -3391,6 +3415,27 @@ def map_payload() -> dict:
     with suppress(Exception):
         report = report_payload(m, sticky["res"], sticky["sup"], frame_bars)
 
+    # The owner's own read -- "قراءتي للسوق" -- as the SAME lines the Telegram
+    # card prints, built from the tape already in hand. The page prints them
+    # verbatim, so it cannot quietly show a shallower view than the bot: this
+    # card carries the stance, the priced entries, the pivots and the honest
+    # win-rate, none of which the report above contains.
+    read: dict | None = None
+    with suppress(Exception):
+        read = {"lines": card_full(m).split("\n"), "card": "full"}
+
+    # The scenarios the owner ARMED himself (`plans`). They live outside
+    # plan()/scenarios() on purpose -- they are his levels, not the desk's --
+    # so the page needs them passed explicitly or his own setups would be
+    # invisible on the very page he shows his friends.
+    armed: list[dict] = []
+    with suppress(Exception):
+        armed = [{"n": i, "direction": pl["direction"], "kind": pl["kind"],
+                  "level": pl["level"], "label": pl.get("label") or "",
+                  "targets": list(pl.get("targets") or []),
+                  "conf": pl.get("conf") or "", "size": pl.get("size") or ""}
+                 for i, pl in enumerate(PLANS, 1)]
+
     return {
         "symbol": SYMBOL,
         "live": live,
@@ -3421,6 +3466,8 @@ def map_payload() -> dict:
         "adx": adx_v,
         "news": news,
         "report": report,
+        "read": read,
+        "armed": armed,
         "clock": _clock(datetime.now(UTC)),
         "tz": TZ_LABEL,
     }
@@ -3698,8 +3745,8 @@ def card_news() -> str:
             if key in seen:
                 continue
             seen.add(key)
-            stamp = f"  <i>({when})</i>" if when else ""
-            lines.append(f"• {tag} {esc(title)}{stamp}")
+            stamp = f"  <i>({esc(str(when))})</i>" if when else ""
+            lines.append(f"• {esc(str(tag))} {esc(str(title))}{stamp}")
     lines.append("")
     lines.append("<i>⚠️ معلومة فقط — مو إشارة. ما بفتح صفقة على الخبر، "
                  "وقواعد الدخول ما تتأثر فيه. القرار الخبري إلك.</i>")
@@ -6343,7 +6390,7 @@ def _opinion(live: float, side: str | None, agree: int,
     return lines
 
 
-def card_full() -> str:
+def card_full(m: dict | None = None) -> str:
     """MY OWN read of the market -- the agent's analysis, not the desk's verdict.
 
     Every tap goes to the live feed (read_market -> biquote, the same source the
@@ -6353,8 +6400,12 @@ def card_full() -> str:
     buy/sell zones, and MY call -- when to buy and when to sell, with the
     owner's $9/$20 sizing. It never prints the desk's gate; the owner asked for
     a read of the market, not the desk's permission.
+
+    `m` is an optional tape already read by the caller (map_payload hands over
+    the six frames it has in hand). One read, one truth -- the page must never
+    print a card built from a second, slightly later quote.
     """
-    m = read_market()
+    m = m or read_market()
     live = m["live"]
     q = m["q"]
     atrs = m["atrs"]
@@ -6694,8 +6745,8 @@ def card_full() -> str:
             if key in seen_t:
                 continue
             seen_t.add(key)
-            stamp = f" <i>({when})</i>" if when else ""
-            L.append(f"  {tag} {esc(str(title)[:100])}{stamp}")
+            stamp = f" <i>({esc(str(when))})</i>" if when else ""
+            L.append(f"  {esc(str(tag))} {esc(str(title)[:100])}{stamp}")
         L.append("  <i>معلومة فقط — مو إشارة دخول.</i>")
 
     # ---- 9. honest close -------------------------------------------------
