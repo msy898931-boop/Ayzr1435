@@ -1737,3 +1737,21 @@ Detail for all of these lives in `MARKETDESK.md`; the daily log is `2026-11-02.m
 - **Name is AYZR** in `map.html` (title/h1/apple-title) AND
   `manifest.webmanifest` (name/short_name/description) — miss the manifest and
   the phone's home screen still says MarketDesk.
+
+## App page: truth in labels (2026-11-17)
+
+- ⭐ **"Absent" is not "true".** `not s.get("waiting", False)` treated a MISSING
+  key as takeable, so a distant resting order could outrank a real entry. The
+  best-trade sort now requires `s.get("waiting") is False`.
+- ⭐ **A "best trade NOW" card must carry its own justification.** `picked_why`
+  names the stronger-but-waiting setup (score + points away) AND the closed
+  market, joined — both facts, neither one excusing the other.
+- ⭐ **A check row is named for what it FOUND, not what it hoped.** The closed
+  path says "السوق مسكّر", not "السوق مفتوح" with a red cross.
+- ⭐ **An advisor with no stated reason INVENTS one** — it blamed "liquidity",
+  which this desk never measures. Ship `no_trade_why` from `plan_check`'s
+  `detail` (so `map_payload` must call `plan_check`, not `plan`) and ban
+  invented causes in the prompt. ADX = trend strength; ATR = volatility.
+- ⚠ `/verify` is **GET `?side=`**; `/reserve` takes **`kind`** (smart|copy).
+  Browser smoke tests write REAL rows into `data/seats.json` — clean up after.
+- Baseline: 576 tests, ruff 48, mypy 3.
