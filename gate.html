@@ -64,7 +64,7 @@ f.addEventListener('submit', async (e) => {
       body: JSON.stringify({password: pw.value})
     });
     if (r.ok) {
-      location.replace('/map');
+      location.replace('/app');
       return;
     }
     const d = await r.json().catch(() => ({}));

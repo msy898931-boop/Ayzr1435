@@ -1,15 +1,23 @@
 {
+  "id": "/app",
   "name": "AYZR — خريطة الذهب",
   "short_name": "AYZR",
   "description": "AYZR — خريطة الذهب اللحظية: المستويات، السيناريوهات، الأهداف، والاتجاه.",
   "lang": "ar",
   "dir": "rtl",
-  "start_url": "/map",
+  "start_url": "/app",
   "scope": "/",
   "display": "standalone",
   "orientation": "portrait-primary",
   "background_color": "#0b0f14",
   "theme_color": "#0b0f14",
+  "categories": ["finance", "productivity"],
+  "prefer_related_applications": false,
+  "shortcuts": [
+    { "name": "أفضل صفقة", "short_name": "الرئيسية", "url": "/app?tab=home" },
+    { "name": "الإشارات", "short_name": "الإشارات", "url": "/app?tab=sig" },
+    { "name": "المستشار", "short_name": "المستشار", "url": "/app?tab=adv" }
+  ],
   "icons": [
     { "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
     { "src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },

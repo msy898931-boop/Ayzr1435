@@ -46,18 +46,22 @@ self.addEventListener('fetch', (e) => {
       url.pathname === '/chart.json' || url.pathname === '/price') {
     return;
   }
-
-  // A page load: try the network, fall back to the shell so the icon opens.
+  // A page load: try the network, fall back to a shell so the icon opens.
   if (req.mode === 'navigate') {
     e.respondWith(fetch(req).catch(() => new Response(
       '<!doctype html><meta charset="utf-8">' +
       '<meta name="viewport" content="width=device-width,initial-scale=1">' +
-      '<body style="background:#0b0f14;color:#e6edf3;font:16px system-ui;' +
-      'padding:40px;text-align:center;direction:rtl">' +
-      '<h1>ما في اتصال</h1>' +
-      '<p>افتح التطبيق لما يرجع النت.</p>' +
-      '<p style="color:#8b949e;font-size:13px">الأسعار ما بتنعرض من الذاكرة ' +
-      '— رقم قديم أخطر من ما في رقم.</p>',
+      '<meta name="theme-color" content="#0b0f14">' +
+      '<title>AYZR — ما في اتصال</title>' +
+      '<body style="margin:0;background:#0b0f14;color:#e6edf3;' +
+      'font:16px system-ui;padding:56px 28px;text-align:center;direction:rtl">' +
+      '<div style="font-size:30px;font-weight:800;letter-spacing:1px;' +
+      'color:#e3b341;margin-bottom:22px">AYZR</div>' +
+      '<h1 style="font-size:20px;margin:0 0 12px">ما في اتصال</h1>' +
+      '<p style="margin:0 0 8px">افتح التطبيق لما يرجع النت.</p>' +
+      '<p style="color:#8b949e;font-size:13px;margin:0">الأسعار ما بتنعرض ' +
+      'من الذاكرة — رقم قديم أخطر من ما في رقم.</p>' +
+      '</body>',
       {headers: {'Content-Type': 'text/html; charset=utf-8'}})));
     return;
   }

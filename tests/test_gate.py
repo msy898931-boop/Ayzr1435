@@ -171,6 +171,21 @@ class GateTest(_Base):
         for marker in ("الرئيسية", "المستشار", "picked_why"):
             self.assertIn(marker, text)
 
+    def test_the_install_button_is_wired_to_the_prompt(self):
+        # An install button that is markup only, or listens to an event the
+        # page never handles, looks installed and does nothing. Both halves
+        # are asserted: the element, and the handler that fills it.
+        _, cookie = self.login()
+        _, _h, body = self.get("/app", cookie=cookie.split(";")[0],
+                               accept="text/html")
+        text = body.decode("utf-8")
+        self.assertIn('id="install"', text)
+        self.assertIn("beforeinstallprompt", text)
+        self.assertIn("appinstalled", text)
+        # The button starts hidden: on a device that cannot install it, an
+        # always-visible "download" that does nothing is worse than none.
+        self.assertIn('id="install" class="install" hidden', text)
+
     def test_repeated_wrong_guesses_are_throttled(self):
         for _ in range(app.GATE_MAX_FAILS):
             self.login("nope")
@@ -231,13 +246,32 @@ class AppAssetTest(_Base):
         self.assertEqual(code, 200)
         self.assertIn("manifest", headers.get("Content-Type", ""))
         data = json.loads(body)
-        self.assertEqual(data["start_url"], "/map")
+        # The installed icon must open the TABBED APP, not the old map page:
+        # start_url is what the home-screen icon launches, so pointing it at
+        # /map installs the wrong thing even though every page still works.
+        self.assertEqual(data["start_url"], "/app")
+        self.assertEqual(data["id"], "/app")
         self.assertEqual(data["display"], "standalone")
         self.assertEqual(data["dir"], "rtl")
         sizes = {i["sizes"] for i in data["icons"]}
         self.assertIn("512x512", sizes)
         self.assertTrue(any(i.get("purpose") == "maskable"
                             for i in data["icons"]))
+
+    def test_every_shortcut_opens_a_tab_that_exists(self):
+        # A launcher shows these as long-press actions; a shortcut to a tab
+        # name the shell does not know would open on home and look broken.
+        _, _, body = self.get("/manifest.webmanifest")
+        _, cookie = self.login()
+        _, _h, app_html = self.get("/app", cookie=cookie.split(";")[0],
+                                   accept="text/html")
+        text = app_html.decode("utf-8")
+        for sc in json.loads(body).get("shortcuts", []):
+            url = sc["url"]
+            self.assertTrue(url.startswith("/app?tab="), url)
+            tab = url.split("tab=", 1)[1]
+            self.assertIn(f'id="t-{tab}"', text,
+                          f"shortcut {sc['name']} points at a missing tab")
 
     def test_the_worker_is_served_and_scoped_to_root(self):
         code, headers, body = self.get("/sw.js")
