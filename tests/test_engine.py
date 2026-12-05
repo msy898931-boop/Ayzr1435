@@ -134,6 +134,45 @@ class SizingTest(unittest.TestCase):
                 p = bot._sized(4100.0, direction, stop)
                 self.assertGreaterEqual(p["rr"], bot.MIN_RR)
 
+    def test_the_stop_sits_past_the_level_by_a_buffer(self):
+        """A stop ONE POINT behind support is inside the noise: the 15m ATR is
+        ~10 points, so any wick takes it out before the level is tested. The
+        stop must sit beyond the level by a real buffer."""
+        p = bot._sized(4100.0, "long", 4095.0, buffer=2.5)
+        # Level 5 points away + 2.5 buffer = 7.5 -> under the $8 floor, so the
+        # floor wins; the stop is still BELOW the level, never on it.
+        self.assertLess(p["stop"], 4095.0)
+        self.assertGreaterEqual(p["risk_usd"], bot.STOP_MIN_USD - 1e-9)
+
+    def test_a_wide_buffer_moves_the_stop_but_never_past_the_window(self):
+        p = bot._sized(4100.0, "long", 4090.0, buffer=50.0)
+        self.assertLessEqual(p["risk_usd"], bot.STOP_MAX_USD + 1e-9)
+        self.assertLess(p["stop"], 4090.0)
+
+    def test_the_buffer_is_read_from_the_15m_frame(self):
+        """The buffer is the frame's own volatility, not a constant -- a quiet
+        hour and a wild one must not get the same stop."""
+        with FakeFeed(mid=4100.0, closes={"15m": [4100.0] * 30}):
+            quiet = bot._stop_buffer(4100.0, 4095.0)
+        wild = [4100.0 + (12.0 if i % 2 else -12.0) for i in range(30)]
+        with FakeFeed(mid=4100.0, closes={"15m": wild}):
+            noisy = bot._stop_buffer(4100.0, 4095.0)
+        self.assertGreaterEqual(quiet, bot.STOP_BUFFER_MIN_PTS)
+        self.assertGreater(noisy, quiet)
+
+    def test_the_card_says_what_placed_the_stop(self):
+        """The owner asked me to place the stop myself, so the card owes him the
+        reason: the level and its buffer, or the $9 default."""
+        from_level = bot._sized(4100.0, "long", 4095.0, buffer=2.5)
+        self.assertTrue(from_level["stop_from_level"])
+        text = "\n".join(bot._plan_lines({**from_level, "risk_pts": 9.0}))
+        self.assertIn("خلف المستوى", text)
+
+        default = bot._sized(4100.0, "long", None)
+        self.assertFalse(default["stop_from_level"])
+        text = "\n".join(bot._plan_lines({**default, "risk_pts": 9.0}))
+        self.assertIn("الافتراضي", text)
+
 
 class PlanGateTest(unittest.TestCase):
     """plan() is the one decision engine. It must refuse a closed market, a
@@ -3473,26 +3512,58 @@ class TargetLadderTest(unittest.TestCase):
     runners. Every card quotes the SAME ladder, from this one producer."""
 
     def test_the_ladder_is_ordered_and_capped(self):
-        # A short from 3900, first rung $10, supports at 3882/3874/3866 -> four
-        # rungs, gains strictly rising and none over the cap.
+        # A short from 3900, first rung $10, supports at 3882/3874/3866: the
+        # market's levels are used first and R multiples only fill what is
+        # missing, so the ladder runs to its full five rungs.
         lad = bot._target_ladder("short", 3900.0, 3910.0, [],
                                  [3882.0, 3874.0, 3866.0], 10.0)
-        self.assertEqual(len(lad), 4)
+        self.assertEqual(len(lad), 5)
         self.assertTrue(lad[0]["first"])
         gains = [r["gain_usd"] for r in lad]
         self.assertEqual(gains, sorted(gains))
         self.assertLessEqual(max(gains), bot.TARGET_LADDER_MAX_USD)
+        # Every rung past the first names what earned it -- a bare number is the
+        # thing the owner asked to stop receiving.
+        for r in lad[1:]:
+            self.assertTrue(r.get("why"), r)
 
     def test_a_crowded_level_is_not_a_rung(self):
-        # A level a dollar past the first rung is not a ladder step: with only
-        # that level, there is no ladder (one rung is not a ladder).
+        """A level a dollar past the first rung is not a ladder STEP.
+
+        It may still be a rung's source if the arithmetic reaches it, but it
+        must never appear as a rung in its own right: two prices a dollar apart
+        are a cluster, and a cluster is not a ladder.
+        """
         lad = bot._target_ladder("short", 3900.0, 3910.0, [], [3889.0], 10.0)
-        self.assertEqual(lad, [])
+        levels = [r["level"] for r in lad]
+        self.assertNotIn(3889.0, levels)
+        # ...and the ladder that IS built says it is arithmetic, not structure.
+        self.assertTrue(all(r.get("why", "").startswith("حسابي")
+                            for r in lad[1:]))
 
     def test_a_level_beyond_the_cap_is_dropped(self):
-        # A single support $50 away exceeds the $40 ladder cap, so no rung.
-        lad = bot._target_ladder("short", 3900.0, 3910.0, [], [3850.0], 10.0)
-        self.assertEqual(lad, [])
+        # A support 120 points away is past the ladder cap: it is not this
+        # trade's upside, it is a different trade.
+        lad = bot._target_ladder("short", 3900.0, 3910.0, [], [3780.0], 10.0)
+        self.assertNotIn(3780.0, [r["level"] for r in lad])
+        self.assertLessEqual(max(r["gain_usd"] for r in lad),
+                             bot.TARGET_LADDER_MAX_USD)
+
+    def test_a_chart_with_nothing_overhead_says_so(self):
+        """When no level earns a rung, the ladder is arithmetic -- and the card
+        must SAY that instead of dressing five multiples up as market levels."""
+        lad = bot._target_ladder("short", 3900.0, 3910.0, [], [], 10.0)
+        self.assertTrue(lad)
+        self.assertIn("حسابية", lad[0].get("note") or "")
+
+    def test_a_market_level_is_preferred_to_an_r_multiple(self):
+        # 3882 is a real support $18 away; the 3R multiple sits at 3870. The
+        # ladder takes the LEVEL and skips past the multiple, because the
+        # market's own price outranks a figure I computed.
+        lad = bot._target_ladder("short", 3900.0, 3910.0, [], [3882.0], 10.0)
+        whys = [r.get("why") for r in lad[1:]]
+        self.assertEqual(whys[0], "مستوى سوق")
+        self.assertAlmostEqual(lad[1]["level"], 3882.0, places=2)
 
     def test_the_first_rung_is_the_graded_target(self):
         # The ladder's first rung must equal the plan's single target, so the
@@ -6020,6 +6091,81 @@ class MultiAssetTest(unittest.TestCase):
         for word, action in (("فضة", "silver"), ("الفضة", "silver"),
                              ("بتكوين", "bitcoin"), ("btc", "bitcoin")):
             self.assertEqual(bot.action_for(word), action, word)
+
+
+class EveryPricedSetupCarriesItsLadderTest(unittest.TestCase):
+    """A priced setup with no ladder is half a plan.
+
+    The owner asked for four or five studied targets on EVERY trade. The
+    scenarios and the playbook are priced on two different paths, so the ladder
+    has to be attached on both -- otherwise half the page shows a single target
+    and the owner has to ask again.
+    """
+
+    def test_every_priced_scenario_and_playbook_entry_has_five_rungs(self):
+        with FakeFeed(mid=4100.0):
+            page = bot.map_payload()
+        a = page["analysis"]
+        setups = list(a["scenarios"]) + list(a["sell"]) + list(a["buy"])
+        self.assertTrue(setups, "the fake tape must produce at least one setup")
+        priced = [s for s in setups if s.get("entry") is not None]
+        self.assertTrue(priced)
+        for s in priced:
+            lad = s.get("ladder") or []
+            self.assertEqual(len(lad), bot.TARGET_LADDER_RUNGS,
+                             f"{s.get('kind') or s.get('name')}: {len(lad)} rungs")
+            # Rung 1 IS the graded target, so the record never moves.
+            self.assertAlmostEqual(lad[0]["level"], s["target"], places=2)
+
+    def test_the_ladder_is_on_the_same_side_as_the_trade(self):
+        """A long's rungs go UP, a short's go DOWN -- a ladder on the wrong side
+        is a stop, and the owner would be reading his loss as a target."""
+        with FakeFeed(mid=4100.0):
+            page = bot.map_payload()
+        a = page["analysis"]
+        for s in list(a["sell"]) + list(a["buy"]):
+            lad = s.get("ladder") or []
+            if not lad:
+                continue
+            long_side = s["direction"] == "long"
+            for r in lad:
+                if long_side:
+                    self.assertGreater(r["level"], s["entry"], r)
+                else:
+                    self.assertLess(r["level"], s["entry"], r)
+
+    def test_the_ladder_never_loses_the_risk_it_was_sized_on(self):
+        """Every rung must pay at least the first one: a rung worth LESS than
+        rung 1 is not an upside step, it is the same trade mislabelled."""
+        with FakeFeed(mid=4100.0):
+            page = bot.map_payload()
+        a = page["analysis"]
+        for s in list(a["sell"]) + list(a["buy"]):
+            lad = s.get("ladder") or []
+            if len(lad) < 2:
+                continue
+            gains = [r["gain_usd"] for r in lad]
+            self.assertEqual(gains, sorted(gains), s.get("kind"))
+
+
+class TheMapIsNamedAyzrTest(unittest.TestCase):
+    """The owner named his map AYZR -- on the page, in the browser tab, and on
+    the phone's home screen. A rename that reaches the <h1> and not the
+    manifest leaves an app called MarketDesk on his home screen."""
+
+    def _read(self, name: str) -> str:
+        root = pathlib.Path(bot.__file__).parent
+        return (root / name).read_text(encoding="utf-8")
+
+    def test_the_page_title_and_heading_say_ayzr(self):
+        html = self._read("map.html")
+        self.assertIn("AYZR", html)
+        self.assertNotIn("<title>خريطة XAUUSD", html)
+
+    def test_the_manifest_says_ayzr(self):
+        manifest = json.loads(self._read("manifest.webmanifest"))
+        self.assertEqual(manifest["short_name"], "AYZR")
+        self.assertIn("AYZR", manifest["name"])
 
 
 class MapMatchesBotTest(unittest.TestCase):

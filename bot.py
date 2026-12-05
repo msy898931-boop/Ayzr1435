@@ -99,6 +99,15 @@ STOP_MAX_USD = 12.0
 TARGET_MIN_USD = 15.0            # ...and take $15-20
 TARGET_MAX_USD = 20.0
 STOP_PICK_USD = 9.0              # the validated sweet spot; a near level may move it
+# THE STOP BEYOND A LEVEL. A stop parked one point behind a support is not a
+# stop, it is a donation: the 15m ATR is ~10 points, so any wick reaches it
+# before the level is even tested. The buffer past the level is a fraction of
+# that frame's own volatility, floored so a dead-quiet hour still clears the
+# spread. This changes WHERE the stop sits behind the level, never the $8-12
+# window the owner set -- when the structural stop is wider than the window the
+# window wins, and the card says so instead of pretending the level protects.
+STOP_BUFFER_ATR = 0.25           # 0.25 x ATR(15m) past the level
+STOP_BUFFER_MIN_PTS = 1.5        # ...but never less than this, whatever the hour
 # The target: risk times this, clamped into the reward window. A 2026 sweep
 # (with the LIVE bands, see backtest/bot2026.py) put the whole $18-24 range on
 # one plateau -- no single value was clearly best, so this keeps the validated
@@ -113,8 +122,12 @@ MIN_RR = 1.5                     # below this a plan is not worth stating
 # desk's record is unchanged -- the ladder is the upside plan, not a new bet.
 TARGET_LADDER_ON = os.environ.get("DESK_TARGET_LADDER", "1").strip().lower() not in \
     ("0", "off", "no", "false")
-TARGET_LADDER_MAX_USD = float(os.environ.get("DESK_TARGET_LADDER_MAX", "40") or "40")
-TARGET_LADDER_RUNGS = int(os.environ.get("DESK_TARGET_LADDER_RUNGS", "4") or "4")
+# Five rungs, because the owner asked for "أربعة أو خمسة أهداف": with a $9 stop
+# and a $20 first rung, 3R-6R land at $27-54, so the cap has to clear 6R or the
+# last rungs can never exist. The cap is what keeps "runner" from meaning
+# "fantasy" -- past it, a rung is a different trade, not this one's upside.
+TARGET_LADDER_MAX_USD = float(os.environ.get("DESK_TARGET_LADDER_MAX", "70") or "70")
+TARGET_LADDER_RUNGS = int(os.environ.get("DESK_TARGET_LADDER_RUNGS", "5") or "5")
 # SECURING. After the first rung is banked, the stop moves to the entry, so the
 # remainder of the trade cannot lose. The owner asked for it by name: "خلي يشتغل
 # عتأمين". It is the difference between a ladder and a lottery -- without it,
@@ -3265,12 +3278,27 @@ def map_analysis(m: dict, live: float, res: list[float], sup: list[float],
         for _sd in ("long", "short"):
             gate_by_side[_sd] = filter_status(_sd, b15g)
 
+    # The 15m volatility is measured ONCE for the whole read and handed to every
+    # _sized() below: the stop buffer is the same number for every setup on this
+    # page, and re-reading the frame per setup would be the same figure bought
+    # several times -- and could differ mid-read.
+    stop_buf = _stop_buffer(live, None)
+    # ...and the 1h swing once too: the ladder's fib rungs and the fibo section
+    # must describe the SAME swing, so one read serves both.
+    fib_d: dict = {}
+    with suppress(Exception):
+        fib_d = fib_levels(live)
+
     def scen_add(direction: str, entry: float, basis: float | None,
                  bkind: str, name: str, tag: str, targets: list[float],
                  stop_level: float | None) -> None:
-        s = _sized(entry, direction, stop_level)
+        s = _sized(entry, direction, stop_level, buffer=stop_buf)
         s["basis"] = basis
         s["basis_kind"] = bkind
+        lad = _target_ladder(direction, entry, s["stop"], res, sup,
+                             s["gain_usd"], fib_d)
+        if lad:
+            s["ladder"] = lad
         s.update(_trade_brief(s, m, live, res, sup, adx_v, struct_read,
                               gate_by_side.get(direction)))
         scen.append({"side": direction, "name": name, "tag": tag,
@@ -3308,7 +3336,7 @@ def map_analysis(m: dict, live: float, res: list[float], sup: list[float],
                     basis: float | None = None,
                     bkind: str = "reject") -> dict:
         lad = _target_ladder(direction, entry, s["stop"], res, sup,
-                             s["gain_usd"])
+                             s["gain_usd"], fib_d)
         out = {**s, "ladder": lad} if lad else dict(s)
         out["basis"] = basis
         out["basis_kind"] = bkind
@@ -3317,31 +3345,31 @@ def map_analysis(m: dict, live: float, res: list[float], sup: list[float],
         return out
 
     if res:
-        s = _sized(res[0], "short", res[0])
+        s = _sized(res[0], "short", res[0], buffer=stop_buf)
         sell.append(with_ladder("short", res[0],
                                 {"kind": "بيع ارتداد (متحفّظ)",
                                  "when": f"لمس {num(res[0])} ورفض", **s},
                                 basis=res[0], bkind="reject"))
     if sup:
-        s = _sized(sup[0] - BREAK_EPS, "short", sup[0])
+        s = _sized(sup[0] - BREAK_EPS, "short", sup[0], buffer=stop_buf)
         sell.append(with_ladder("short", sup[0] - BREAK_EPS,
                                 {"kind": "بيع كسر (اختراقي) ⭐",
                                  "when": f"كسر {num(sup[0])} بإغلاق", **s},
                                 basis=sup[0], bkind="break"))
     if plan_d and plan_d.get("direction") == "short":
-        s = _sized(live, "short", min(res) if res else None)
+        s = _sized(live, "short", min(res) if res else None, buffer=stop_buf)
         sell.append(with_ladder("short", live,
                                 {"kind": "بيع فوري (مع الاتجاه)",
                                  "when": "بالسعر الحالي", **s},
                                 basis=None, bkind="market"))
     if sup:
-        s = _sized(sup[0], "long", sup[0])
+        s = _sized(sup[0], "long", sup[0], buffer=stop_buf)
         buy.append(with_ladder("long", sup[0],
                                {"kind": "شراء عند الدعم",
                                 "when": f"لمس {num(sup[0])} ورفض", **s},
                                basis=sup[0], bkind="reject"))
     if res:
-        s = _sized(res[0] + BREAK_EPS, "long", res[0])
+        s = _sized(res[0] + BREAK_EPS, "long", res[0], buffer=stop_buf)
         buy.append(with_ladder("long", res[0] + BREAK_EPS,
                                {"kind": "شراء اختراق",
                                 "when": f"إغلاق فوق {num(res[0])}", **s},
@@ -4652,24 +4680,57 @@ def news_result_watch(seen: dict) -> str | None:
     return card_news_result(fresh)
 
 
-def _sized(entry: float, direction: str, stop_level: float | None) -> dict:
+def _stop_buffer(entry: float, stop_level: float | None) -> float:
+    """How far PAST a level the stop belongs, in points.
+
+    A stop a point behind support is not a stop -- it is a donation, because a
+    wick on the 15m frame travels several points before the level is even
+    tested. The buffer is a fraction of that frame's own ATR, floored so a dead
+    hour still clears the spread. When the frame cannot be read the floor is
+    used: a slightly generous stop is a smaller error than a stop inside the
+    noise, and this function must never be the reason a trade is refused.
+
+    Capped at the owner's own risk window: the buffer may move the stop, it may
+    never widen it past what he said he is willing to lose.
+    """
+    buf = STOP_BUFFER_MIN_PTS
+    with suppress(Exception):
+        b15 = bars("15m", 300)
+        a = atr(closed(b15, "15m")) if b15 else None
+        if isinstance(a, (int, float)) and a > 0:
+            buf = max(STOP_BUFFER_MIN_PTS, a * STOP_BUFFER_ATR)
+    # The buffer is measured in points, so cap it in points too.
+    return min(buf, STOP_MAX_USD / POINT_VALUE)
+
+
+def _sized(entry: float, direction: str, stop_level: float | None,
+           buffer: float | None = None) -> dict:
     """Size one trade from `entry`, the desk's single set of rules.
 
     Both ends live inside the owner's windows: risk in $8-12, reward in $15-20.
-    The stop is tightened by `stop_level` when that level is close enough to
-    matter, then clamped to the risk window. The target is the risk times
-    TARGET_RR, then clamped into the reward window -- and re-floored at
-    risk * MIN_RR so the R:R floor can never be broken by the clamp (with a
-    $8-12 risk the floor needs at most $18, inside the $20 cap by construction).
+    The stop is placed BEYOND `stop_level` by `buffer` points -- the level
+    protects the trade only if the stop sits outside the noise around it -- then
+    clamped to the risk window. The target is the risk times TARGET_RR, then
+    clamped into the reward window -- and re-floored at risk * MIN_RR so the R:R
+    floor can never be broken by the clamp (with a $8-12 risk the floor needs at
+    most $18, inside the $20 cap by construction).
+
+    `buffer` defaults to `_stop_buffer()`, read from the 15m frame. A caller
+    that already knows the volatility passes it in, so one page load measures it
+    once instead of per setup -- and so a test can pin the number.
+
     plan() and the scenario card both call this, so no surface can quote a
     trade the desk would reject.
     """
     d = 1 if direction == "long" else -1
     pts = STOP_PICK_USD / POINT_VALUE
     if stop_level is not None:
+        buf = _stop_buffer(entry, stop_level) if buffer is None else buffer
+        # Distance from entry to the stop the LEVEL asks for: past the level by
+        # the buffer, never less than the floor the window sets.
         room = (entry - stop_level) * d / POINT_VALUE
         if room > 0:
-            pts = min(room + 1.0, STOP_MAX_USD / POINT_VALUE)
+            pts = min(room + buf, STOP_MAX_USD / POINT_VALUE)
     pts = max(STOP_MIN_USD / POINT_VALUE,
               min(pts, STOP_MAX_USD / POINT_VALUE))
     stop = entry - d * pts * POINT_VALUE
@@ -4679,24 +4740,38 @@ def _sized(entry: float, direction: str, stop_level: float | None) -> dict:
     gain_usd = max(gain_usd, risk_usd * MIN_RR)
     tgt = entry + d * (gain_usd / POINT_VALUE)
     rr = gain_usd / risk_usd if risk_usd else 0.0
+    # A level tighter than the window is a stop the MARKET wanted, and the card
+    # should say the level set it rather than the $9 default.
+    from_level = stop_level is not None and pts < STOP_PICK_USD / POINT_VALUE
     return {"direction": direction, "entry": entry, "stop": stop,
             "target": tgt, "rr": rr, "risk_usd": risk_usd,
-            "risk_pts": risk_usd / POINT_VALUE, "gain_usd": gain_usd}
+            "risk_pts": risk_usd / POINT_VALUE, "gain_usd": gain_usd,
+            "stop_from_level": from_level}
 
 
 def _target_ladder(direction: str, entry: float, stop: float,
                    res: list[float], sup: list[float],
-                   first_gain: float) -> list[dict]:
-    """The take-profit ladder, from the market's own levels -- one producer.
+                   first_gain: float, fib: dict | None = None) -> list[dict]:
+    """The take-profit ladder, every rung earned by something on the chart.
 
-    The owner asked for a ladder instead of a single ~$20 target: 2, 3 or 4
-    rungs as the levels allow, in order, capped at TARGET_LADDER_MAX_USD for the
-    whole ladder. Each rung is a real level ahead of the entry (resistance for a
-    long, support for a short) between the first rung and the cap, so the ladder
-    is the market's structure, not a set of arbitrary increments. The FIRST rung
-    is the graded target -- unchanged -- so the record never moves; the rest are
-    the runner levels the owner may hold for. Returns [] when the switch is off
-    or no level qualifies, so every caller falls back to the single target.
+    The owner asked for four or five rungs instead of a single ~$20 target, and
+    for them to be STUDIED -- so a rung is never a round number I invented. Each
+    one names its source in `why`, and the sources are tried in order of how
+    much they mean:
+
+      1. the graded target (risk x TARGET_RR) -- the first rung, always;
+      2. a real level ahead (resistance for a long, support for a short);
+      3. a Fibonacci extension of the 1h swing, when the level list runs out;
+      4. a plain R multiple, only to fill the last rung or two.
+
+    A level the price can already touch is history, not a target, and two rungs
+    a dollar apart are a cluster and not a ladder -- so every rung must clear
+    the previous one by `min_step` and the whole ladder is capped at
+    TARGET_LADDER_MAX_USD. Rung 1 is the graded target, so the desk's record
+    never moves: the ladder is the upside plan, not a new bet.
+
+    Returns [] when the switch is off or nothing qualifies, so every caller
+    falls back to the single target.
     """
     if not TARGET_LADDER_ON or TARGET_LADDER_RUNGS < 2:
         return []
@@ -4705,33 +4780,97 @@ def _target_ladder(direction: str, entry: float, stop: float,
     # A ladder must be SPREAD, not two levels a dollar apart: each new rung has
     # to clear the previous one by a real step, so the owner reads a plan and not
     # a cluster.
-    min_step = max(POINT_VALUE * 3.0, first_gain * 0.25)
+    min_step = max(POINT_VALUE * 3.0, first_gain * 0.20)
+    rungs: list[dict] = [{"level": first_tgt, "gain_usd": first_gain,
+                          "first": True, "why": "الهدف الأساسي"}]
+
+    # Candidates in order of meaning: the market's own levels and the swing's
+    # extensions are STRUCTURE; an R multiple is only arithmetic filling the
+    # gaps between them.
+    structural: list[tuple[float, str]] = []
+    fillers: list[tuple[float, str]] = []
     levels = sorted((res if direction == "long" else sup),
                     key=lambda x: abs(x - entry))
-    rungs: list[dict] = [{"level": first_tgt, "gain_usd": first_gain,
-                          "first": True}]
     for lv in levels:
-        # Only levels AHEAD of the entry, past the first rung, inside the cap.
-        if (lv - entry) * d <= (first_tgt - entry) * d:
+        if (lv - entry) * d > (first_tgt - entry) * d:
+            structural.append((lv, "مستوى سوق"))
+    # The fib extensions come from the CALLER's read, never from a fresh fetch:
+    # one page load already measured the swing, and a rung must not depend on a
+    # second read that could disagree -- or, in a test, on the live market.
+    for ratio, lv in ((fib or {}).get("extensions") or {}).items():
+        try:
+            lv = float(lv)
+        except (TypeError, ValueError):
             continue
+        if (lv - entry) * d > 0:
+            structural.append((lv, "امتداد فيبو "
+                               + ratio.replace("1.272", "127")
+                               .replace("1.618", "161") + "%"))
+    risk_pts = abs(entry - stop)
+    if risk_pts > 0:
+        # An R multiple is the last resort, and it SAYS so: when the chart has no
+        # level above the entry, calling a made-up number a "target" would be the
+        # desk inventing structure it cannot see. "حسابي" is the honest label --
+        # the rung is a multiple of the risk, nothing more.
+        for mult in (3.0, 4.0, 5.0, 6.0):
+            fillers.append((entry + d * risk_pts * mult, f"حسابي {mult:.0f}R"))
+
+    def dist(x: tuple[float, str]) -> float:
+        return (x[0] - entry) * d
+
+    structural = sorted([c for c in structural
+                         if abs(c[0] - entry) * POINT_VALUE <= TARGET_LADDER_MAX_USD],
+                        key=dist)
+    fillers = sorted([c for c in fillers
+                      if abs(c[0] - entry) * POINT_VALUE <= TARGET_LADDER_MAX_USD],
+                     key=dist)
+
+    # THE LAST RUNG IS THE MARKET'S, NOT THE ARITHMETIC'S. A filler that happens
+    # to be nearer would otherwise eat every slot and bury the one real level
+    # overhead -- so the farthest structural candidate inside the cap keeps the
+    # last slot, and the fillers may only fill the space BEFORE it. Letting a
+    # filler past the reserved level would silently drop the structure the
+    # ladder exists to reach.
+    reserved = structural[-1] if structural else None
+    if reserved is not None:
+        pool = structural[:-1] + [f for f in fillers if dist(f) < dist(reserved)]
+        limit = TARGET_LADDER_RUNGS - 1
+    else:
+        pool = structural + fillers
+        limit = TARGET_LADDER_RUNGS
+    pool = sorted(pool, key=dist)
+
+    for lv, why in pool:
         gain = abs(lv - entry) * POINT_VALUE
-        if gain > TARGET_LADDER_MAX_USD:
-            continue
         if gain - rungs[-1]["gain_usd"] < min_step:
             continue
-        rungs.append({"level": lv, "gain_usd": gain, "first": False})
-        if len(rungs) >= TARGET_LADDER_RUNGS:
+        rungs.append({"level": lv, "gain_usd": gain, "first": False,
+                      "why": why})
+        if len(rungs) >= limit:
             break
+    if reserved is not None:
+        gain = abs(reserved[0] - entry) * POINT_VALUE
+        if gain - rungs[-1]["gain_usd"] >= min_step:
+            rungs.append({"level": reserved[0], "gain_usd": gain,
+                          "first": False, "why": reserved[1]})
     if len(rungs) < 2:
         return []
+    # Say whether the ladder is the market's or the arithmetic's. A ladder made
+    # only of R multiples is not a weaker plan -- it is a plan on a chart with
+    # nothing overhead, and the owner is owed that sentence rather than a set of
+    # numbers dressed up as levels.
+    if all(r.get("why", "").startswith("حسابي") for r in rungs[1:]):
+        rungs[0]["note"] = ("فوق السعر ما في مستويات مسجّلة — الأهداف حسابية "
+                            "بمضاعفات الخطر، مو مستويات سوق")
     return rungs
 
 
 def _ladder_line(direction: str, entry: float, stop: float,
-                 res: list[float], sup: list[float], gain_usd: float) -> str | None:
+                 res: list[float], sup: list[float], gain_usd: float,
+                 fib: dict | None = None) -> str | None:
     """The ladder as one owner-facing line, or None -- one formatter, so every
     card that shows the ladder shows the SAME numbers."""
-    lad = _target_ladder(direction, entry, stop, res, sup, gain_usd)
+    lad = _target_ladder(direction, entry, stop, res, sup, gain_usd, fib)
     if not lad:
         return None
     return " · ".join(f"{i + 1}) {num(r['level'])} (+${r['gain_usd']:.0f})"
@@ -5082,7 +5221,7 @@ def plan_check(m: dict | None = None) -> dict:
     # The take-profit ladder, from the market's own levels. Attached to every
     # taken plan (basis or wall) so no card can quote a different ladder.
     ladder = _target_ladder(p["direction"], p["entry"], p["stop"], res, sup,
-                            p["gain_usd"])
+                            p["gain_usd"], fib_levels(p["entry"]))
     if ladder:
         p["ladder"] = ladder
     return {"plan": p, "reason": "ok", "detail": ""}
@@ -5100,20 +5239,32 @@ def plan(m: dict | None = None) -> dict | None:
 
 def _plan_lines(p: dict) -> list[str]:
     d = "شراء 🟢" if p["direction"] == "long" else "بيع 🔴"
+    # WHY the stop is where it is: the owner asked me to place it myself, so the
+    # card has to say what placed it -- the level plus its volatility buffer, or
+    # the $9 default when no level was close enough to matter. A stop with no
+    # stated reason is the same as no stop.
+    if p.get("stop_from_level"):
+        stop_why = "خلف المستوى + مساحة تقلّب"
+    else:
+        stop_why = f"الافتراضي (${STOP_PICK_USD:.0f})"
     lines = [f"{d} · دخول {num(p['entry'])}",
              f"🛡 الوقف {num(p['stop'])} "
-             f"(−{p['risk_pts']:.1f} نقطة = −${p['risk_usd']:.0f})"]
+             f"(−{p['risk_pts']:.1f} نقطة = −${p['risk_usd']:.0f}) — {stop_why}"]
     ladder = p.get("ladder") or []
     if ladder:
-        # The ladder: rung 1 is the graded target, the rest are runners.
+        # The ladder: rung 1 is the graded target, the rest are runners -- each
+        # one labelled with the thing on the chart that earns it, so the owner is
+        # reading a plan and not five numbers.
         lines.append(f"🎯 الهدف ١ {num(ladder[0]['level'])} "
                      f"(+${ladder[0]['gain_usd']:.0f})")
-        rest = ladder[1:]
-        if rest:
-            rungs = " · ".join(
-                f"{i + 2}) {num(r['level'])} (+${r['gain_usd']:.0f})"
-                for i, r in enumerate(rest))
-            lines.append(f"🎯 سلّم الأهداف: {rungs}")
+        if len(ladder) > 1:
+            lines.append("🎯 سلّم الأهداف:")
+        for i, r in enumerate(ladder[1:], 2):
+            why = r.get("why") or ""
+            lines.append(f"   {i}) {num(r['level'])} (+${r['gain_usd']:.0f})"
+                         + (f" — {why}" if why else ""))
+        if ladder[0].get("note"):
+            lines.append(f"   <i>{ladder[0]['note']}</i>")
     else:
         lines.append(f"🎯 الهدف {num(p['target'])} "
                      f"(+{p['gain_usd']/POINT_VALUE:.1f} نقطة = "

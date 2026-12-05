@@ -3,13 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>خريطة XAUUSD — لحظية</title>
-<meta name="description" content="خريطة XAUUSD اللحظية: المستويات، الفيبو، السيناريوهات، والاتجاه.">
+<title>AYZR — خريطة الذهب اللحظية</title>
+<meta name="description" content="AYZR — خريطة الذهب اللحظية: المستويات، السيناريوهات، الأهداف، والاتجاه.">
 <meta name="theme-color" content="#0b0f14">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="MarketDesk">
+<meta name="apple-mobile-web-app-title" content="AYZR">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png">
 <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
@@ -63,6 +63,9 @@
   .trade.short > .hd { border-bottom:2px solid #f85149; }
   .trade > .hd .name { font-size:15px; font-weight:700; flex:1; min-width:140px; }
   .trade > .bd { padding:14px 16px; }
+  .ladder { margin:4px 0 0; padding-inline-start:18px; font-size:13px; }
+  .ladder li { margin:3px 0; }
+  .t-tgt { color:#e3b341; }
   .badge { font-size:11px; font-weight:700; padding:3px 9px; border-radius:20px;
            border:1px solid; letter-spacing:.3px; white-space:nowrap; }
   .g-A { color:#3fb950; border-color:#2b6b3a; background:rgba(63,185,80,.12); }
@@ -111,7 +114,7 @@
 <body>
 <div class="wrap">
   <div class="top">
-    <h1>🥇 خريطة <span id="sym">XAUUSD</span> — لحظية</h1>
+    <h1>🥇 <span style="color:#e3b341">AYZR</span> — خريطة <span id="sym">XAUUSD</span> — لحظية</h1>
     <div class="live"><span class="dot"></span>السعر كل 5 ثواني · التحليل كل ساعة · آخر قراءة <b id="clock">—</b> <span id="tz"></span> · <a href="/compare" style="color:#58a6ff;text-decoration:none">🧭 المقارنة الثلاثية ←</a></div>
   </div>
   <div class="price" id="live">—</div>
@@ -324,8 +327,15 @@ function render(d){
     const beyond = (s.targets || []).filter(x => isLong ? x > s.target : x < s.target);
     const tgts = beyond.length
       ? `<div><span class="lbl">بعد الهدف — لو كمّل</span><span class="val" style="font-size:13px">${beyond.map(F).join(" ← ")}</span></div>` : "";
+    // The ladder is the UPSIDE PLAN, so each rung carries the reason it exists:
+    // a market level, a fib extension, or an honest "حسابي" multiple. A list of
+    // bare numbers would be five prices with no argument -- exactly what the
+    // owner asked me to stop printing.
     const ladder = (s.ladder && s.ladder.length)
-      ? `<div class="kv muted" style="margin-top:6px">🎯 سلّم الأهداف: ${s.ladder.map((r,i)=>`${i+1}) ${F(r.level)} (+$${r.gain_usd.toFixed(0)})`).join(" · ")}</div>` : "";
+      ? `<div class="sect"><span class="t t-tgt">🎯 سلّم الأهداف — خمس محطات</span>
+           <ul class="ladder">${s.ladder.map((r,i)=>`<li><b>${i+1}) ${F(r.level)}</b> <span class="val sup">+$${r.gain_usd.toFixed(0)}</span> <span class="muted">— ${esc(r.why||"")}</span></li>`).join("")}</ul>
+           ${s.ladder[0] && s.ladder[0].note ? `<div class="kv muted">${esc(s.ladder[0].note)}</div>` : ""}
+         </div>` : "";
     return `<div class="trade ${isLong?'long':'short'}">
       <div class="hd">
         <span class="name">${esc(head)}</span>
@@ -335,7 +345,8 @@ function render(d){
       <div class="bd">
         <div class="nums">
           <div><span class="lbl">الدخول</span><span class="val">${F(trig)}</span></div>
-          <div><span class="lbl">الوقف</span><span class="val res">${F(s.stop)}</span></div>
+          <div><span class="lbl">الوقف</span><span class="val res">${F(s.stop)}</span>
+            <span class="muted" style="font-size:11px">${s.stop_from_level?"خلف المستوى + مساحة تقلّب":"الافتراضي $9"}</span></div>
           <div><span class="lbl">الهدف</span><span class="val sup">${F(s.target)}</span></div>
           <div><span class="lbl">R:R</span><span class="val">${s.rr!=null?s.rr.toFixed(2):"—"}</span></div>
           <div><span class="lbl">الخطر</span><span class="val">$${s.risk_usd!=null?s.risk_usd.toFixed(0):"—"}</span></div>
