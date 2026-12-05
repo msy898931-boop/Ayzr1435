@@ -157,6 +157,20 @@ class GateTest(_Base):
                                 accept="text/html")
         self.assertEqual(code, 200)
 
+    def test_the_app_page_itself_is_served_and_carries_its_parts(self):
+        # The redirect test above proves WHERE "/" sends the owner; it never
+        # fetches /app. A missing app.html answers 500 there and no test
+        # noticed -- the page was only ever checked in a browser.
+        _, cookie = self.login()
+        code, _h, body = self.get("/app", cookie=cookie.split(";")[0],
+                                  accept="text/html")
+        self.assertEqual(code, 200)
+        text = body.decode("utf-8")
+        # The tab bar, and the field that makes a best-trade card explain a
+        # stronger-but-waiting setup instead of silently showing a weaker one.
+        for marker in ("الرئيسية", "المستشار", "picked_why"):
+            self.assertIn(marker, text)
+
     def test_repeated_wrong_guesses_are_throttled(self):
         for _ in range(app.GATE_MAX_FAILS):
             self.login("nope")
