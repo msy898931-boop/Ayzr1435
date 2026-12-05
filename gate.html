@@ -2,9 +2,15 @@
 <html lang="ar" dir="rtl">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0b0f14">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="AYZR">
 <title>MarketDesk — دخول</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+<link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png">
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -32,6 +38,12 @@
          border-right:3px solid #f85149; color:#ff9d95; }
   .err.on { display:block; }
   .foot { text-align:center; color:#6e7681; font-size:12px; margin-top:20px; }
+  .install { width:100%; margin-top:10px; padding:11px; font-size:14px;
+             font-weight:600; border-radius:10px; cursor:pointer;
+             background:transparent; border:1px solid #30363d; color:#e3b341;
+             font-family:inherit; }
+  .install:active { transform:translateY(1px); }
+  .install[hidden] { display:none; }
 </style>
 </head>
 <body>
@@ -44,6 +56,7 @@
          placeholder="••••••••" required autofocus>
   <button id="go" type="submit">دخول</button>
   <div class="err" id="err"></div>
+  <button id="install" class="install" type="button" hidden>⬇️ نزّل التطبيق عالموبايل</button>
   <p class="foot">الدخول للأعضاء فقط</p>
 </form>
 <script>
@@ -78,6 +91,47 @@ f.addEventListener('submit', async (e) => {
   go.disabled = false;
   go.textContent = 'دخول';
 });
+
+/* Install to the home screen from the LOGIN page too. The owner reaches /login
+ * first (the gate redirects there), so this is the page the browser grades --
+ * a manifest link only on /app was invisible to him. */
+let INSTALL_EVT = null;
+const isStandalone = () =>
+  matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () =>
+    navigator.serviceWorker.register('/sw.js').catch(() => {}));
+}
+
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  INSTALL_EVT = e;
+  if (!isStandalone()) document.getElementById('install').hidden = false;
+});
+
+document.getElementById('install').addEventListener('click', async () => {
+  const btn = document.getElementById('install');
+  if (INSTALL_EVT) {
+    INSTALL_EVT.prompt();
+    const { outcome } = await INSTALL_EVT.userChoice;
+    if (outcome === 'accepted') btn.hidden = true;
+    INSTALL_EVT = null;
+    return;
+  }
+  const ios = /iPad|iPhone|iPod/.test(navigator.userAgent);
+  alert(ios
+    ? 'على الآيفون: اضغط زر المشاركة ⬆️ تحت، وبعدها «إضافة إلى الشاشة الرئيسية».'
+    : 'من قائمة المتصفح ⋮ اختار «تثبيت التطبيق» أو «إضافة إلى الشاشة الرئيسية».');
+});
+
+window.addEventListener('appinstalled', () => {
+  document.getElementById('install').hidden = true;
+});
+
+if (!isStandalone() && /iPad|iPhone|iPod/.test(navigator.userAgent)) {
+  document.getElementById('install').hidden = false;
+}
 </script>
 </body>
 </html>

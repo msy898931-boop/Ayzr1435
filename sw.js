@@ -78,3 +78,42 @@ self.addEventListener('fetch', (e) => {
     );
   }
 });
+
+/* ---------- trade notifications ----------
+ * The server sends an EMPTY push: a doorbell, not a message. Nothing is
+ * encrypted and nothing is trusted from it -- the worker wakes, asks the desk
+ * what happened (`/notify.json`, with the gate cookie it already has), and only
+ * then shows a notification. So a spoofed push can at most make the phone ask
+ * a question; it can never put words on the owner's screen.
+ */
+self.addEventListener('push', (e) => {
+  e.waitUntil((async () => {
+    let d = {};
+    try {
+      const r = await fetch('/notify.json', {credentials: 'include', cache: 'no-store'});
+      if (r.ok) d = await r.json();
+    } catch (_) { /* offline: fall through to the generic line */ }
+    await self.registration.showNotification(d.title || 'AYZR', {
+      body: d.body || 'في تحديث عالتطبيق.',
+      icon: '/icons/icon-192.png',
+      badge: '/icons/icon-192.png',
+      dir: 'rtl',
+      lang: 'ar',
+      tag: 'ayzr-trade',
+      renotify: true,
+      data: {url: d.url || '/app?tab=sig'}
+    });
+  })());
+});
+
+self.addEventListener('notificationclick', (e) => {
+  e.notification.close();
+  const want = (e.notification.data && e.notification.data.url) || '/app?tab=sig';
+  e.waitUntil((async () => {
+    const all = await self.clients.matchAll({type: 'window', includeUncontrolled: true});
+    for (const c of all) {
+      if (c.url.includes('/app') && 'focus' in c) return c.focus();
+    }
+    if (self.clients.openWindow) return self.clients.openWindow(want);
+  })());
+});

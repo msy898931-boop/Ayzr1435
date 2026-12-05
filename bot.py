@@ -6237,6 +6237,24 @@ def _parse(stamp: str | None):
         return None
 
 
+def _push_doorbell() -> None:
+    """Ring the owner's phone. Silent on every failure.
+
+    A push is a courtesy on top of the Telegram card, never a dependency: if the
+    module is missing, the password is unset or the push service is down, the
+    trade must still be recorded and the card must still go out. So this
+    swallows everything and never blocks the desk -- the actual send runs in a
+    thread (`notify_async`).
+    """
+    try:
+        if alerts_are_off():
+            return
+        import push
+        push.notify_async(os.environ.get("DESK_GATE_PASSWORD", "").strip())
+    except Exception as exc:  # noqa: BLE001 - a doorbell must never break a trade
+        print(f"push doorbell skipped: {type(exc).__name__}", flush=True)
+
+
 def add_trade(direction, entry, stop, target=None, size=None, note=None,
               targets=None) -> int:
     """Record a new open trade.
@@ -6258,7 +6276,13 @@ def add_trade(direction, entry, stop, target=None, size=None, note=None,
             (SYMBOL, direction, entry, stop, first, size, _utcnow(), note,
              json.dumps(ladder) if ladder else None, stop))
         c.commit()
-        return int(cur.lastrowid or 0)
+        tid = int(cur.lastrowid or 0)
+    # The phone's doorbell. `add_trade` is the ONE funnel every real entry goes
+    # through -- the desk's own trades, an armed plan, and a hand-recorded one --
+    # so hooking here cannot miss one. `restore_journal` writes its rows with
+    # raw SQL precisely so a restart does not replay the book as new alerts.
+    _push_doorbell()
+    return tid
 
 
 def all_trades() -> list[sqlite3.Row]:
@@ -8238,6 +8262,34 @@ def _alert_chats(allow: set[str]) -> list[str]:
     return sorted(allow)
 
 
+def _push_subs() -> list:
+    """The phones subscribed to trade alerts, for the pinned backup."""
+    try:
+        import push
+        return push.load_subs()
+    except Exception as exc:  # noqa: BLE001 - a backup must not fail on this
+        print(f"push subs skipped: {type(exc).__name__}", flush=True)
+        return []
+
+
+def _push_subs_restore(subs) -> None:
+    """Put the subscriptions back ONLY when the file is gone.
+
+    A restore runs at every boot on Render. Writing unconditionally would let a
+    stale pinned blob overwrite a phone that subscribed since the last backup --
+    the same trap the sticky pool and the gate settings already avoid.
+    """
+    if not isinstance(subs, list) or not subs:
+        return
+    try:
+        import push
+        if push.SUBS_PATH.exists():
+            return
+        push.save_subs([s for s in subs if isinstance(s, dict) and s.get("endpoint")])
+    except Exception as exc:  # noqa: BLE001
+        print(f"push subs restore skipped: {type(exc).__name__}", flush=True)
+
+
 def _dump_journal() -> dict:
     return {"version": 1, "symbol": SYMBOL, "saved_at": _utcnow(),
             "trades": [dict(t) for t in all_trades()],
@@ -8251,7 +8303,12 @@ def _dump_journal() -> dict:
             # reservation that lived only in a file would vanish on restart --
             # and a lost reservation is a customer who never hears back.
             "seats": load_seats(),
-            "plans": [dict(p) for p in PLANS]}
+            "plans": [dict(p) for p in PLANS],
+            # Same reason as `seats`: no disk on the free plan. A push
+            # subscription is the only thing that makes a phone ring, and
+            # re-making it needs the owner's hands on the phone -- so a
+            # restart must not silently turn his notifications off.
+            "push_subs": _push_subs()}
 
 
 def backup_journal(tg: Telegram) -> bool:
@@ -8365,6 +8422,9 @@ def restore_journal(tg: Telegram) -> int:
     sticky = blob.get("sticky")
     if isinstance(sticky, dict) and not STICKY_PATH.exists():
         _sticky_save(sticky)
+    # The phones, restored the same way: only when the file is absent, so a
+    # phone that subscribed after the last backup is never dropped by it.
+    _push_subs_restore(blob.get("push_subs"))
     armed = blob.get("plans")
     if isinstance(armed, list) and not PLANS_PATH.exists():
         got = _parse_plans(json.dumps(armed))

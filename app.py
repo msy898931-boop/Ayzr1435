@@ -35,6 +35,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bot as desk  # noqa: E402
+import push as webpush
 
 STARTED = time.time()
 SELF_PING_S = 480   # 8 minutes: two beats fit inside Render's 15-minute idle window
@@ -120,6 +121,34 @@ def map_json() -> bytes:
     with _MAP_LOCK:
         _MAP_CACHE["at"], _MAP_CACHE["body"] = now, body
     return body
+
+
+def _notify_payload() -> dict:
+    """The one open trade, as a notification body.
+
+    Read from the SAME journal `_open_card` reads, so the alert and the card
+    cannot disagree. The newest OPEN row is the one the push is about: an empty
+    push is only a doorbell, and this is what it finds behind the door.
+    """
+    try:
+        op = desk.open_trades()
+    except Exception as exc:  # noqa: BLE001 - a dead read must not 500 the worker
+        print(f"notify read failed: {exc}", flush=True)
+        return {"title": "AYZR", "body": "في تحديث عالتطبيق.", "n": 0}
+    if not op:
+        return {"title": "AYZR", "body": "ولا صفقة مفتوحة هلّق.", "n": 0}
+    t = op[-1]
+    side = "شراء 🟢" if t["direction"] == "long" else "بيع 🔴"
+    entry = t["entry"]
+    stop = t["stop"]
+    target = t["target"]
+    parts = [f"{side} · دخل {entry:.2f}"]
+    if stop is not None:
+        parts.append(f"وقف {float(stop):.2f}")
+    if target is not None:
+        parts.append(f"هدف {float(target):.2f}")
+    return {"title": f"صفقة جديدة #{t['id']}", "body": " · ".join(parts),
+            "n": len(op), "url": "/app?tab=sig"}
 
 
 def chart_json() -> bytes:
@@ -242,7 +271,8 @@ class Health(BaseHTTPRequestHandler):
         """
         if not GATE_PASSWORD:
             return True   # no password set: behave exactly as before
-        if path in ("/login", "/health", "/manifest.webmanifest", "/sw.js"):
+        if path in ("/login", "/health", "/manifest.webmanifest", "/sw.js",
+                    "/vapid"):
             return True
         return path.startswith("/icons/")
 
@@ -291,9 +321,20 @@ class Health(BaseHTTPRequestHandler):
         else:
             self._send(400, {"error": res.get("error") or "ما انحفظ الحجز"})
 
+    def _post_subscribe(self) -> None:
+        body = self._json_body()
+        if body is None:
+            self._send(400, {"error": "طلب غير صالح"})
+            return
+        sub = body.get("subscription") if isinstance(body.get("subscription"), dict) else body
+        sub = dict(sub or {})
+        sub["ua"] = str(self.headers.get("User-Agent") or "")
+        n = webpush.add_sub(sub)
+        self._send(200, {"ok": True, "devices": n})
+
     def do_POST(self) -> None:  # noqa: N802 - http.server API
         path = self.path.split("?")[0].rstrip("/") or "/"
-        if path in ("/ask", "/reserve"):
+        if path in ("/ask", "/reserve", "/subscribe"):
             # Both are behind the SAME gate as the pages that call them: a
             # stranger with the URL must not be able to spend the advisor budget
             # or write rows into the waiting list. The gate cookie is the whole
@@ -303,6 +344,8 @@ class Health(BaseHTTPRequestHandler):
                 return
             if path == "/ask":
                 self._post_ask()
+            elif path == "/subscribe":
+                self._post_subscribe()
             else:
                 self._post_reserve()
             return
@@ -351,6 +394,27 @@ class Health(BaseHTTPRequestHandler):
             return
         if not self._allowed(path) and not _gate_ok(self._cookie()):
             self._deny()
+            return
+        if path == "/vapid":
+            # The public half of the VAPID key. A public key is safe to hand a
+            # stranger -- it can only be used to VERIFY, and it must be
+            # reachable before login or the browser cannot subscribe. With no
+            # password there is no key (it is derived from the password), so
+            # say so instead of handing out an empty string the browser would
+            # then fail on with a useless "subscribe failed".
+            key = webpush.public_key(webpush.derive_key(GATE_PASSWORD))
+            if not key:
+                self._send(503, {"error": "notifications unavailable"})
+                return
+            self._send(200, {"key": key})
+            return
+        if path == "/notify.json":
+            # What the worker fetches when a push wakes it. This is the only
+            # place the alert TEXT is built, so a notification can never say
+            # something the app itself would not show.
+            self._send_raw(200, "application/json; charset=utf-8",
+                           json.dumps(_notify_payload(),
+                                      ensure_ascii=False).encode())
             return
         if path == "/map.json":
             self._send_raw(200, "application/json; charset=utf-8", map_json())

@@ -53,6 +53,14 @@
   }
   .install:active { transform:translateY(1px); }
   .install[hidden] { display:none; }
+  .notify {
+    display:block; width:100%; margin-top:7px; padding:8px 12px;
+    font:inherit; font-size:13px; font-weight:700; color:var(--gold);
+    background:transparent; border:1px solid #30363d; border-radius:10px;
+    cursor:pointer;
+  }
+  .notify:active { transform:translateY(1px); }
+  .notify[hidden] { display:none; }
 
   .wrap { padding:14px 14px 8px; max-width:820px; margin:0 auto; }
   .tab { display:none; }
@@ -235,6 +243,7 @@
   </div>
   <div class="sub" id="sub">—</div>
   <button id="install" class="install" hidden>⬇️ نزّل التطبيق</button>
+  <button id="notify" class="notify" hidden>🔔 شغّل إشعارات الصفقات</button>
 </header>
 
 <main class="wrap">
@@ -701,6 +710,64 @@ window.addEventListener('appinstalled', () => {
 // Show it anyway there -- its click explains the manual steps.
 if (!isStandalone() && /iPad|iPhone|iPod/.test(navigator.userAgent)) {
   document.getElementById('install').hidden = false;
+}
+
+/* ---------- trade notifications ----------
+ * The phone has to be ASKED once, by a real tap: a permission prompt that
+ * appears on page load is ignored or blocked. So the button is shown only while
+ * the answer is still "default" -- once granted or denied there is nothing left
+ * to ask, and a button that does nothing is worse than no button.
+ *
+ * The subscription is stored on the server against the gate cookie, so only
+ * this desk's own members can make a phone ring.
+ */
+const urlB64ToU8 = (s) => {
+  const pad = '='.repeat((4 - s.length % 4) % 4);
+  const raw = atob((s + pad).replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from([...raw].map((c) => c.charCodeAt(0)));
+};
+
+async function enableNotifications() {
+  const btn = document.getElementById('notify');
+  try {
+    const perm = await Notification.requestPermission();
+    if (perm !== 'granted') {
+      btn.textContent = '🔕 الإشعارات مسكّرة من إعدادات المتصفح';
+      return;
+    }
+    const reg = await navigator.serviceWorker.ready;
+    const vr = await fetch('/vapid');
+    if (!vr.ok) throw new Error('no key');
+    const { key } = await vr.json();
+    if (!key) throw new Error('no key');
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) {
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlB64ToU8(key)
+      });
+    }
+    await fetch('/subscribe', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({subscription: sub})
+    });
+    btn.hidden = true;
+  } catch (err) {
+    btn.textContent = '⚠️ ما زبطت — جرّب كمان مرة';
+  }
+}
+
+if ('Notification' in window && 'PushManager' in window) {
+  const btn = document.getElementById('notify');
+  if (Notification.permission === 'default') {
+    btn.hidden = false;
+    btn.addEventListener('click', enableNotifications);
+  } else if (Notification.permission === 'granted') {
+    // Already allowed: re-register silently so a reinstall or a cleared store
+    // puts the phone back on the list without asking the owner anything.
+    navigator.serviceWorker.ready.then(() => enableNotifications()).catch(() => {});
+  }
 }
 </script>
 </body>

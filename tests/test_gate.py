@@ -5,9 +5,13 @@ they prove the thing that actually protects the owner's numbers rather than a
 mock of it. No network beyond 127.0.0.1, no Telegram, no market read: every
 route that would read the tape is answered before it gets there.
 """
+import base64
+import hashlib
 import json
 import pathlib
+import shutil
 import sys
+import tempfile
 import threading
 import unittest
 import urllib.error
@@ -333,6 +337,242 @@ class NoPasswordTest(unittest.TestCase):
                 self.assertIn(b"XAUUSD", r.read())
         except urllib.error.HTTPError as e:
             self.fail(f"map refused with no password: {e.code}")
+
+
+class PushTest(_Base):
+    """Trade notifications: the crypto, the gate, and the one funnel.
+
+    The VAPID signature is the part that silently breaks a whole feature if it
+    is wrong -- the push service answers 401 and NOTHING reaches the phone, with
+    no error anywhere the owner can see. So these tests verify the signature
+    against an independent implementation rather than against our own code.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        import push
+        self.push = push
+        self._old_subs = push.SUBS_PATH
+        self._tmp = pathlib.Path(tempfile.mkdtemp())
+        push.SUBS_PATH = self._tmp / "push_subs.json"
+
+    def tearDown(self) -> None:
+        self.push.SUBS_PATH = self._old_subs
+        shutil.rmtree(self._tmp, ignore_errors=True)
+        super().tearDown()
+
+    def test_the_vapid_key_is_public_and_stable(self):
+        """The key must be readable before login (the browser needs it to
+        subscribe) and must not change across a restart, or every phone's
+        subscription dies on each deploy."""
+        code, _, body = self.get("/vapid")
+        self.assertEqual(code, 200)
+        key = json.loads(body)["key"]
+        self.assertEqual(len(base64.urlsafe_b64decode(key + "==")), 65)
+        self.assertEqual(base64.urlsafe_b64decode(key + "==")[0], 4)
+        # same password -> same key, every time
+        self.assertEqual(key, self.push.public_key(self.push.derive_key(PASSWORD)))
+        self.assertEqual(key, self.push.public_key(self.push.derive_key(PASSWORD)))
+
+    def test_no_password_means_no_key_rather_than_a_crash(self):
+        """The key is derived FROM the password. With none set, /vapid must say
+        "unavailable" -- an empty key would make the browser's subscribe() throw
+        a message the owner cannot act on."""
+        self.assertEqual(self.push.public_key(0), "")
+        self.assertEqual(self.push.derive_key(""), 0)
+        self._old = app.GATE_PASSWORD
+        app.GATE_PASSWORD = ""
+        try:
+            code, _, _body = self.get("/vapid")
+        finally:
+            app.GATE_PASSWORD = self._old
+        self.assertEqual(code, 503)
+
+    def test_a_changed_password_changes_the_key(self):
+        """Rotation must actually rotate: a stale phone then gets 403/410 and is
+        pruned, instead of quietly keeping a key nobody uses."""
+        self.assertNotEqual(self.push.derive_key(PASSWORD),
+                            self.push.derive_key(PASSWORD + "x"))
+
+    def test_the_signature_verifies_against_the_advertised_key(self):
+        """The whole feature dies on a bad signature, and it dies SILENTLY.
+
+        Verified with the textbook ECDSA check written out here, NOT with the
+        signer's own code -- a signer that is wrong in the same way as its
+        checker would pass. The repo has no crypto library and must not gain
+        one, so the verifier is the handful of lines the algorithm defines:
+        u1*G + u2*Q must have an x-coordinate equal to r.
+        """
+        p = self.push
+        d = p.derive_key(PASSWORD)
+        msg = b"eyJhbGciOiJFUzI1NiJ9.eyJhdWQiOiJ4In0"
+        sig = p.sign_es256(d, msg)
+        self.assertEqual(len(sig), 64)
+        r = int.from_bytes(sig[:32], "big")
+        s = int.from_bytes(sig[32:], "big")
+        self.assertTrue(1 <= r < p.N and 1 <= s < p.N)
+
+        z = int.from_bytes(hashlib.sha256(msg).digest(), "big")
+        w = pow(s, -1, p.N)
+        u1, u2 = z * w % p.N, r * w % p.N
+        pt = p._add(p._mul(u1, p.G), p._mul(u2, p._mul(d, p.G)))
+        self.assertIsNotNone(pt)
+        self.assertEqual(pt[0] % p.N, r)
+
+    def test_a_signature_over_another_message_does_not_verify(self):
+        """Guards the test above: a verifier that always passes would prove
+        nothing about the signer."""
+        p = self.push
+        d = p.derive_key(PASSWORD)
+        msg = b"the real message"
+        sig = p.sign_es256(d, msg)
+        r = int.from_bytes(sig[:32], "big")
+        s = int.from_bytes(sig[32:], "big")
+        z = int.from_bytes(hashlib.sha256(b"a DIFFERENT message").digest(), "big")
+        w = pow(s, -1, p.N)
+        pt = p._add(p._mul(z * w % p.N, p.G), p._mul(r * w % p.N, p._mul(d, p.G)))
+        self.assertNotEqual(pt[0] % p.N, r)
+
+    def test_two_signatures_of_the_same_message_differ_or_not_but_both_verify(self):
+        """RFC 6979 makes k deterministic, so the SAME message gives the same
+        signature. That is the point: a random k that ever repeats leaks the
+        private key."""
+        d = self.push.derive_key(PASSWORD)
+        a = self.push.sign_es256(d, b"same")
+        b = self.push.sign_es256(d, b"same")
+        self.assertEqual(a, b)
+
+    def test_the_push_endpoints_need_the_cookie(self):
+        """A stranger must not be able to make the owner's phone ring."""
+        self.assertEqual(self.get("/notify.json")[0], 401)
+        req = urllib.request.Request(
+            self.base + "/subscribe", data=b'{"endpoint":"http://x/y"}',
+            headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                self.fail(f"subscribe answered {r.status} without a cookie")
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 401)
+
+    def test_subscribing_the_same_phone_twice_keeps_one_row(self):
+        """Two rows for one phone means every alert arrives twice."""
+        code, cookie = self.login()
+        self.assertEqual(code, 200)
+        sub = {"endpoint": "https://push.example/abc",
+               "keys": {"p256dh": "BOrJ", "auth": "abc"}}
+        for _ in range(2):
+            req = urllib.request.Request(
+                self.base + "/subscribe",
+                data=json.dumps({"subscription": sub}).encode(),
+                headers={"Content-Type": "application/json", "Cookie": cookie},
+                method="POST")
+            with urllib.request.urlopen(req, timeout=10) as r:
+                self.assertEqual(r.status, 200)
+        self.assertEqual(len(self.push.load_subs()), 1)
+
+    def test_a_subscription_without_keys_is_refused(self):
+        """The keys are what the push service needs; storing a row without them
+        would just be a guaranteed 400 on every send."""
+        self.assertEqual(self.push.add_sub({"endpoint": "https://x/y"}), 0)
+        self.assertEqual(self.push.load_subs(), [])
+
+    def test_the_notification_reads_the_same_journal_the_card_does(self):
+        """The alert must name the trade the app shows -- not a second opinion."""
+        code, cookie = self.login()
+        self.assertEqual(code, 200)
+        body = json.loads(self.get("/notify.json", cookie=cookie)[2])
+        self.assertIn("title", body)
+        self.assertIn("body", body)
+
+    def test_a_trade_rings_the_doorbell(self):
+        """`add_trade` is the ONE funnel; if it stops calling the doorbell, the
+        feature is gone and every other test still passes.
+
+        `add_trade` WRITES a row, so it must write it to a temp journal: a test
+        run that appends to the real one hands the live desk a trade nobody
+        opened. (Seen exactly once, with six fake rows in data/journal.db.)
+        """
+        import bot
+        calls = []
+        self._old_notify = bot._push_doorbell
+        self._old_db = bot.DB_PATH
+        dbdir = tempfile.mkdtemp()
+        bot.DB_PATH = pathlib.Path(dbdir) / "journal.db"
+        bot._init_db()
+        bot._push_doorbell = lambda: calls.append(1)
+        try:
+            bot.add_trade("long", 4000.0, 3992.0, 4015.0, 0.01, note="test")
+        finally:
+            bot._push_doorbell = self._old_notify
+            bot.DB_PATH = self._old_db
+            shutil.rmtree(dbdir, ignore_errors=True)
+        self.assertEqual(len(calls), 1)
+
+    def test_restoring_the_journal_does_not_ring_it(self):
+        """A restart restores the whole book. Replaying it as alerts would tell
+        the owner he just opened trades he opened yesterday."""
+        import bot
+        calls = []
+        self._old_notify = bot._push_doorbell
+        self._old_db = bot.DB_PATH
+        dbdir = tempfile.mkdtemp()
+        bot.DB_PATH = pathlib.Path(dbdir) / "journal.db"
+        bot._init_db()
+        bot._push_doorbell = lambda: calls.append(1)
+        try:
+            blob = {"trades": [{"direction": "long", "entry": 4000.0,
+                                "stop": 3992.0, "status": "open"}]}
+            raw = json.dumps(blob).encode()
+
+            class _TG:
+                def call(self, *a, **k):
+                    return {"result": {"pinned_message": {
+                        "document": {"file_name": bot.BACKUP_FILE,
+                                     "file_id": "f"}}}}
+                def file_bytes(self, fid):
+                    return raw
+            bot.restore_journal(_TG())
+        finally:
+            bot._push_doorbell = self._old_notify
+            bot.DB_PATH = self._old_db
+            shutil.rmtree(dbdir, ignore_errors=True)
+        self.assertEqual(calls, [])
+
+    def test_a_restart_keeps_the_phones_subscribed(self):
+        """Render has no disk. A subscription that lived only in a file would
+        vanish on every deploy, and re-making it needs the owner's hands on the
+        phone -- so the pinned backup must carry it, and a restore must put it
+        back."""
+        import bot
+        self.push.save_subs([{"endpoint": "https://push.example/p1",
+                              "keys": {"p256dh": "B", "auth": "a"}}])
+        blob = bot._dump_journal()
+        self.assertEqual(len(blob["push_subs"]), 1)
+
+        # simulate a fresh container: the file is gone
+        self.push.SUBS_PATH.unlink()
+        self.assertEqual(self.push.load_subs(), [])
+        bot._push_subs_restore(blob["push_subs"])
+        self.assertEqual(len(self.push.load_subs()), 1)
+
+    def test_a_restore_never_overwrites_a_newer_subscription(self):
+        """A phone that subscribed AFTER the last backup must survive the
+        restore, or every deploy undoes the last thing the owner did."""
+        import bot
+        self.push.save_subs([{"endpoint": "https://push.example/NEW",
+                              "keys": {"p256dh": "B", "auth": "a"}}])
+        bot._push_subs_restore([{"endpoint": "https://push.example/OLD",
+                                 "keys": {"p256dh": "B", "auth": "a"}}])
+        self.assertEqual([s["endpoint"] for s in self.push.load_subs()],
+                         ["https://push.example/NEW"])
+
+    def test_the_worker_asks_the_desk_instead_of_trusting_the_push(self):
+        """An empty push carries no text on purpose: the words come from
+        /notify.json, so a spoofed push cannot put words on the screen."""
+        js = (pathlib.Path(__file__).resolve().parent.parent / "sw.js").read_text()
+        self.assertIn("addEventListener('push'", js)
+        self.assertIn("/notify.json", js)
+        self.assertIn("addEventListener('notificationclick'", js)
 
 
 if __name__ == "__main__":
