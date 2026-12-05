@@ -22,6 +22,8 @@ that pin at startup. Telegram is the durable store here.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import sys
@@ -44,6 +46,26 @@ CHART_CACHE_S = 20   # the candle chart reads one frame; a slightly longer cache
 PRICE_CACHE_S = 2    # the price is one light call; let it feel near-instant
 MAP_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "map.html")
 COMPARE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "comparison.html")
+GATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gate.html")
+
+# THE GATE. The owner wants his friends to read the desk from a phone, and one
+# shared password is what he chose. So the page is no longer public: without a
+# valid cookie /map answers 302 to /login, and every JSON route answers 401.
+#
+# The cookie is HMAC-signed rather than a stored session id: the free plan has
+# no disk and no database, so a signature the server can re-check is the only
+# state that survives a restart. The key is derived from the password itself --
+# change the password and every old cookie dies, which is the behaviour he
+# expects from a shared secret.
+GATE_PASSWORD = os.environ.get("DESK_GATE_PASSWORD", "").strip()
+GATE_SECRET = hashlib.sha256(
+    ("marketdesk-gate:" + GATE_PASSWORD).encode()).digest()
+GATE_COOKIE = "desk_auth"
+GATE_DAYS = 30
+GATE_MAX_FAILS = 8       # per client, per window -- a shared password is guessable
+GATE_FAIL_WINDOW_S = 900
+_GATE_FAILS: dict = {}
+_GATE_FAILS_LOCK = threading.Lock()
 
 # The live map: /map serves the page, /map.json serves the numbers. The numbers
 # come from bot.map_payload() -- the SAME functions the Telegram cards call --
@@ -111,6 +133,48 @@ def chart_json() -> bytes:
     return body
 
 
+def _gate_token() -> str:
+    """A cookie value the server can verify without storing anything.
+
+    The payload is the expiry, the tag is its HMAC. No session table, so a
+    restart on a diskless host cannot log everyone out.
+    """
+    exp = str(int(time.time()) + GATE_DAYS * 86400)
+    tag = hmac.new(GATE_SECRET, exp.encode(), hashlib.sha256).hexdigest()[:32]
+    return f"{exp}.{tag}"
+
+
+def _gate_ok(value: str | None) -> bool:
+    """True only for a cookie this server signed and that has not expired."""
+    if not value or "." not in value:
+        return False
+    exp, _, tag = value.partition(".")
+    if not exp.isdigit() or int(exp) < time.time():
+        return False
+    want = hmac.new(GATE_SECRET, exp.encode(), hashlib.sha256).hexdigest()[:32]
+    return hmac.compare_digest(tag, want)
+
+
+def _gate_throttled(ip: str) -> bool:
+    """A shared password is worth brute-forcing; cap failures per client."""
+    now = time.time()
+    with _GATE_FAILS_LOCK:
+        hits = [t for t in _GATE_FAILS.get(ip, []) if now - t < GATE_FAIL_WINDOW_S]
+        _GATE_FAILS[ip] = hits
+        return len(hits) >= GATE_MAX_FAILS
+
+
+def _gate_fail(ip: str) -> None:
+    now = time.time()
+    with _GATE_FAILS_LOCK:
+        _GATE_FAILS.setdefault(ip, []).append(now)
+        # Keep the dict from growing without bound on a public host.
+        if len(_GATE_FAILS) > 512:
+            for k in [k for k, v in _GATE_FAILS.items()
+                      if not v or now - v[-1] > GATE_FAIL_WINDOW_S]:
+                _GATE_FAILS.pop(k, None)
+
+
 class Health(BaseHTTPRequestHandler):
     def _send(self, code: int, body: dict) -> None:
         raw = json.dumps(body).encode()
@@ -120,16 +184,99 @@ class Health(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
-    def _send_raw(self, code: int, ctype: str, raw: bytes) -> None:
+    def _send_raw(self, code: int, ctype: str, raw: bytes,
+                  extra: dict | None = None) -> None:
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(raw)
 
+    def _cookie(self) -> str | None:
+        raw = self.headers.get("Cookie") or ""
+        for part in raw.split(";"):
+            name, _, val = part.strip().partition("=")
+            if name == GATE_COOKIE:
+                return val
+        return None
+
+    def _client(self) -> str:
+        # Render terminates TLS and forwards the real address here.
+        fwd = self.headers.get("X-Forwarded-For") or ""
+        return (fwd.split(",")[0].strip() or self.client_address[0])
+
+    def _deny(self) -> None:
+        """Send the caller away: a browser to the login page, an API to 401."""
+        accept = self.headers.get("Accept") or ""
+        wants_page = "text/html" in accept and "application/json" not in accept
+        if wants_page:
+            self._send_raw(302, "text/html; charset=utf-8", b"",
+                           {"Location": "/login"})
+            return
+        self._send(401, {"error": "login required"})
+
+    def _allowed(self, path: str) -> bool:
+        """Everything is private except the login page, the login call and health.
+
+        `/health` stays open on purpose: Render polls it to decide whether the
+        deploy is alive, and the owner uses it to prove from outside that a
+        deploy landed. It exposes counts and flags, never a level or a price.
+        """
+        if not GATE_PASSWORD:
+            return True   # no password set: behave exactly as before
+        return path in ("/login", "/health")
+
+    def do_POST(self) -> None:  # noqa: N802 - http.server API
+        path = self.path.split("?")[0].rstrip("/") or "/"
+        if path != "/gate":
+            self._send(404, {"error": "not found"})
+            return
+        if not GATE_PASSWORD:
+            self._send(500, {"error": "no password configured"})
+            return
+        ip = self._client()
+        if _gate_throttled(ip):
+            self._send(429, {"error": "محاولات كتير — استنى شوي"})
+            return
+        try:
+            length = min(int(self.headers.get("Content-Length") or 0), 4096)
+            body = json.loads(self.rfile.read(length) or b"{}")
+            given = str(body.get("password") or "")
+        except Exception:  # noqa: BLE001 - a malformed body is a failed login
+            self._send(400, {"error": "طلب غير صالح"})
+            return
+        if not hmac.compare_digest(given, GATE_PASSWORD):
+            _gate_fail(ip)
+            self._send(401, {"error": "كلمة السر غلط"})
+            return
+        with _GATE_FAILS_LOCK:
+            _GATE_FAILS.pop(ip, None)
+        # `Secure` only over TLS: on Render the proxy says so in
+        # X-Forwarded-Proto, and a plain-http test of the same build must not
+        # silently drop the cookie a browser would then never send back.
+        proto = (self.headers.get("X-Forwarded-Proto") or "http").lower()
+        secure = "; Secure" if proto == "https" else ""
+        cookie = (f"{GATE_COOKIE}={_gate_token()}; Path=/; "
+                  f"Max-Age={GATE_DAYS * 86400}; HttpOnly; SameSite=Lax{secure}")
+        self._send_raw(200, "application/json; charset=utf-8",
+                       json.dumps({"ok": True}).encode(),
+                       {"Set-Cookie": cookie})
+
     def do_GET(self) -> None:  # noqa: N802 - http.server API
         path = self.path.split("?")[0].rstrip("/") or "/"
+        if path == "/login":
+            try:
+                with open(GATE_PATH, "rb") as fh:
+                    self._send_raw(200, "text/html; charset=utf-8", fh.read())
+            except Exception as exc:  # noqa: BLE001
+                self._send(500, {"error": f"login page missing: {exc}"})
+            return
+        if not self._allowed(path) and not _gate_ok(self._cookie()):
+            self._deny()
+            return
         if path == "/map.json":
             self._send_raw(200, "application/json; charset=utf-8", map_json())
             return
@@ -155,7 +302,13 @@ class Health(BaseHTTPRequestHandler):
             except Exception as exc:  # noqa: BLE001
                 self._send(500, {"error": f"comparison page missing: {exc}"})
             return
-        if path in ("/", "/health"):
+        if path == "/":
+            # The desk is the front door now, not a JSON blob. A friend who
+            # types the bare URL lands on the map (or on /login via the gate).
+            self._send_raw(302, "text/html; charset=utf-8", b"",
+                           {"Location": "/map"})
+            return
+        if path == "/health":
             # Liveness is the whole point of this endpoint, so it must answer
             # even while the database is busy: a health check that can block is
             # a health check that can fail the deploy.

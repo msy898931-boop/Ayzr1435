@@ -1,0 +1,226 @@
+"""The gate: one shared password, and nothing leaves without it.
+
+These tests start the REAL handler on a loopback port and speak HTTP to it, so
+they prove the thing that actually protects the owner's numbers rather than a
+mock of it. No network beyond 127.0.0.1, no Telegram, no market read: every
+route that would read the tape is answered before it gets there.
+"""
+import json
+import pathlib
+import sys
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+import app
+
+PASSWORD = "test-pass-123"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A browser follows the 302 to /login; a test must see the 302 itself."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def _serve() -> tuple[ThreadingHTTPServer, str]:
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), app.Health)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+
+
+class _Base(unittest.TestCase):
+    def setUp(self) -> None:
+        self._old_pw = app.GATE_PASSWORD
+        self._old_secret = app.GATE_SECRET
+        app.GATE_PASSWORD = PASSWORD
+        app.GATE_SECRET = app.hashlib.sha256(b"test-secret").digest()
+        app._GATE_FAILS.clear()
+        self.srv, self.base = _serve()
+
+    def tearDown(self) -> None:
+        self.srv.shutdown()
+        self.srv.server_close()
+        app.GATE_PASSWORD = self._old_pw
+        app.GATE_SECRET = self._old_secret
+        app._GATE_FAILS.clear()
+
+    def get(self, path: str, cookie: str | None = None,
+            accept: str = "application/json") -> tuple[int, dict, bytes]:
+        req = urllib.request.Request(self.base + path, headers={"Accept": accept})
+        if cookie:
+            req.add_header("Cookie", cookie)
+        try:
+            with _OPENER.open(req, timeout=10) as r:
+                return r.status, dict(r.headers), r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, dict(e.headers), e.read()
+
+    def login(self, pw: str = PASSWORD) -> tuple[int, str]:
+        req = urllib.request.Request(
+            self.base + "/gate",
+            data=json.dumps({"password": pw}).encode(),
+            headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, r.headers.get("Set-Cookie") or ""
+        except urllib.error.HTTPError as e:
+            return e.code, e.headers.get("Set-Cookie") or ""
+
+
+class GateTest(_Base):
+    def test_the_map_is_not_readable_without_a_cookie(self):
+        code, _, body = self.get("/map", accept="text/html")
+        self.assertEqual(code, 302)
+        self.assertNotIn(b"XAUUSD", body)
+
+    def test_the_numbers_are_not_readable_without_a_cookie(self):
+        for route in ("/map.json", "/chart.json", "/price"):
+            code, _, body = self.get(route)
+            self.assertEqual(code, 401, route)
+            self.assertNotIn(b"3757", body)
+
+    def test_the_wrong_password_is_refused(self):
+        code, cookie = self.login("nope")
+        self.assertEqual(code, 401)
+        self.assertEqual(cookie, "")
+
+    def test_the_right_password_opens_the_numbers(self):
+        code, cookie = self.login()
+        self.assertEqual(code, 200)
+        self.assertIn(app.GATE_COOKIE, cookie)
+        # The cookie alone must satisfy the gate -- that is what a browser sends.
+        pair = cookie.split(";")[0]
+        code, _, _ = self.get("/price", cookie=pair)
+        self.assertIn(code, (200, 500))   # 500 = market read failed; the gate passed
+
+    def test_a_forged_cookie_is_refused(self):
+        for bad in ("9999999999.deadbeef", "abc.def", "123", ""):
+            code, _, _ = self.get("/price", cookie=f"{app.GATE_COOKIE}={bad}")
+            self.assertEqual(code, 401, bad)
+
+    def test_a_cookie_signed_with_another_key_is_refused(self):
+        other = app.hashlib.sha256(b"some-other-secret").digest()
+        real = app.GATE_SECRET
+        app.GATE_SECRET = other
+        good_for_other = app._gate_token()
+        app.GATE_SECRET = real
+        code, _, _ = self.get("/price",
+                              cookie=f"{app.GATE_COOKIE}={good_for_other}")
+        self.assertEqual(code, 401)
+
+    def test_changing_the_password_kills_the_old_cookie(self):
+        _, cookie = self.login()
+        pair = cookie.split(";")[0]
+        app.GATE_SECRET = app.hashlib.sha256(
+            ("marketdesk-gate:" + "a-new-password").encode()).digest()
+        code, _, _ = self.get("/price", cookie=pair)
+        self.assertEqual(code, 401)
+
+    def test_the_login_page_is_reachable_without_a_cookie(self):
+        code, _, body = self.get("/login", accept="text/html")
+        self.assertEqual(code, 200)
+        self.assertIn("كلمة السر".encode(), body)
+
+    def test_health_stays_open_and_leaks_no_price(self):
+        code, _, body = self.get("/health")
+        self.assertEqual(code, 200)
+        data = json.loads(body)
+        self.assertEqual(data["status"], "ok")
+        for secret in ("entry", "stop", "target", "price", "levels_detail"):
+            self.assertNotIn(secret, data)
+
+    def test_the_root_goes_to_the_map_not_to_a_json_blob(self):
+        # Without a cookie the gate answers first: a stranger lands on /login,
+        # never on a JSON blob and never on the numbers.
+        code, headers, _ = self.get("/", accept="text/html")
+        self.assertEqual(code, 302)
+        self.assertEqual(headers.get("Location"), "/login")
+        # With a cookie the same URL leads to the desk itself.
+        _, cookie = self.login()
+        code, headers, _ = self.get("/", cookie=cookie.split(";")[0],
+                                    accept="text/html")
+        self.assertEqual(code, 302)
+        self.assertEqual(headers.get("Location"), "/map")
+
+    def test_repeated_wrong_guesses_are_throttled(self):
+        for _ in range(app.GATE_MAX_FAILS):
+            self.login("nope")
+        code, _ = self.login()      # even the RIGHT one is refused now
+        self.assertEqual(code, 429)
+
+    def test_the_cookie_is_secure_only_over_tls(self):
+        def set_cookie(proto: str | None) -> str:
+            req = urllib.request.Request(
+                self.base + "/gate",
+                data=json.dumps({"password": PASSWORD}).encode(),
+                headers={"Content-Type": "application/json"}, method="POST")
+            if proto:
+                req.add_header("X-Forwarded-Proto", proto)
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.headers.get("Set-Cookie") or ""
+        self.assertIn("Secure", set_cookie("https"))
+        self.assertNotIn("Secure", set_cookie(None))
+
+    def test_a_browser_flow_works_with_a_cookie_jar(self):
+        # The real thing: log in, keep the cookie like a phone browser does,
+        # then read the page and the numbers with no further credential.
+        jar = urllib.request.HTTPCookieProcessor()
+        opener = urllib.request.build_opener(jar, _NoRedirect)
+        login = urllib.request.Request(
+            self.base + "/gate",
+            data=json.dumps({"password": PASSWORD}).encode(),
+            headers={"Content-Type": "application/json"}, method="POST")
+        opener.open(login, timeout=10).read()
+        self.assertTrue(jar.cookiejar, "no cookie was kept")
+        page = opener.open(urllib.request.Request(
+            self.base + "/map", headers={"Accept": "text/html"}), timeout=10)
+        self.assertEqual(page.status, 200)
+        self.assertIn("XAUUSD".encode(), page.read())
+
+    def test_a_bad_body_is_refused_without_crashing(self):
+        req = urllib.request.Request(
+            self.base + "/gate", data=b"not json",
+            headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                code = r.status
+        except urllib.error.HTTPError as e:
+            code = e.code
+        self.assertEqual(code, 400)
+
+
+class NoPasswordTest(unittest.TestCase):
+    """With no password configured the desk behaves exactly as it did before,
+    so an owner who has not set one is never locked out of his own page."""
+
+    def setUp(self) -> None:
+        self._old = app.GATE_PASSWORD
+        app.GATE_PASSWORD = ""
+        self.srv, self.base = _serve()
+
+    def tearDown(self) -> None:
+        self.srv.shutdown()
+        self.srv.server_close()
+        app.GATE_PASSWORD = self._old
+
+    def test_the_map_opens_when_no_password_is_set(self):
+        req = urllib.request.Request(self.base + "/map",
+                                     headers={"Accept": "text/html"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                self.assertEqual(r.status, 200)
+                self.assertIn(b"XAUUSD", r.read())
+        except urllib.error.HTTPError as e:
+            self.fail(f"map refused with no password: {e.code}")
+
+
+if __name__ == "__main__":
+    unittest.main()

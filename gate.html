@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0b0f14">
+<title>MarketDesk — دخول</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; display:flex; align-items:center;
+         justify-content:center; padding:20px; line-height:1.6;
+         font-family: system-ui,"Segoe UI",Tahoma,sans-serif;
+         background:#0b0f14; color:#e6edf3; }
+  .box { width:100%; max-width:380px; background:#161b22;
+         border:1px solid #30363d; border-radius:16px; padding:28px 24px; }
+  .logo { text-align:center; font-size:34px; margin-bottom:6px; }
+  h1 { font-size:19px; text-align:center; margin:0 0 4px; }
+  .sub { text-align:center; color:#8b949e; font-size:13px; margin:0 0 22px; }
+  label { display:block; font-size:13px; color:#8b949e; margin-bottom:7px; }
+  input { width:100%; padding:13px 14px; font-size:16px; border-radius:10px;
+          border:1px solid #30363d; background:#0d1117; color:#e6edf3;
+          font-family:inherit; outline:none; }
+  input:focus { border-color:#e3b341; }
+  button { width:100%; margin-top:16px; padding:13px; font-size:16px;
+           font-weight:700; border:0; border-radius:10px; cursor:pointer;
+           background:#e3b341; color:#0b0f14; font-family:inherit; }
+  button:active { transform:translateY(1px); }
+  button:disabled { opacity:.55; cursor:default; }
+  .err { display:none; margin-top:14px; padding:10px 12px; font-size:14px;
+         border-radius:9px; background:rgba(248,81,73,.12);
+         border-right:3px solid #f85149; color:#ff9d95; }
+  .err.on { display:block; }
+  .foot { text-align:center; color:#6e7681; font-size:12px; margin-top:20px; }
+</style>
+</head>
+<body>
+<form class="box" id="f">
+  <div class="logo">📊</div>
+  <h1>MarketDesk</h1>
+  <p class="sub">خريطة الذهب والسيناريوهات — لحظية</p>
+  <label for="pw">كلمة السر</label>
+  <input id="pw" type="password" autocomplete="current-password"
+         placeholder="••••••••" required autofocus>
+  <button id="go" type="submit">دخول</button>
+  <div class="err" id="err"></div>
+  <p class="foot">الدخول للأعضاء فقط</p>
+</form>
+<script>
+const f = document.getElementById('f'),
+      pw = document.getElementById('pw'),
+      go = document.getElementById('go'),
+      err = document.getElementById('err');
+
+f.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  err.classList.remove('on');
+  go.disabled = true;
+  go.textContent = '...';
+  try {
+    const r = await fetch('/gate', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({password: pw.value})
+    });
+    if (r.ok) {
+      location.replace('/map');
+      return;
+    }
+    const d = await r.json().catch(() => ({}));
+    err.textContent = d.error || 'كلمة السر غلط';
+    err.classList.add('on');
+    pw.select();
+  } catch (_) {
+    err.textContent = 'ما قدرنا نوصل للسيرفر — جرّب كمان مرة';
+    err.classList.add('on');
+  }
+  go.disabled = false;
+  go.textContent = 'دخول';
+});
+</script>
+</body>
+</html>
