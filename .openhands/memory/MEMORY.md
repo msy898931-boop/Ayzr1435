@@ -1712,3 +1712,28 @@ Detail for all of these lives in `MARKETDESK.md`; the daily log is `2026-11-02.m
 - Page order: trades → scenarios → levels → eye → daily → read, with a `.jump`
   nav. One `tradeCard()` renderer for scenarios + playbook; `paintCard()` for
   daily/report/read.
+
+## Stop buffer, 5-rung ladder, AYZR name (2026-11-17, later)
+
+- ⭐ **The stop was inside the noise:** `_sized()` used `level ± 1.0 pt`, but the
+  15m ATR on gold is ~9.6 pts — any wick took it before the level was tested.
+  `_stop_buffer()` = `max(1.5, 0.25 × ATR(15m))` pts PAST the level, capped in
+  points at the $12 window. Callers pass `buffer=` when they already measured
+  the frame (`stop_buf` in `map_analysis`) so one page load measures once.
+  `stop_from_level` drives the card's "خلف المستوى" vs "الافتراضي ($9)" line.
+- ⭐ **`_target_ladder(..., fib=)` takes the fib from the CALLER.** Reading it
+  inside made a unit test depend on the live market and read the swing twice per
+  page load. Priority: graded target → market levels → fib 127/161 → `حسابي NR`.
+- ⚠ **The filler bug:** near 3R/4R/5R/6R fillers ate all five slots while a real
+  fib level sat at +$61 unseen. Fix — the farthest structural candidate inside
+  the cap RESERVES the last slot; fillers are filtered to `dist < dist(reserved)`.
+  When every rung is `حسابي`, rung 1 carries a `note` saying the ladder is
+  arithmetic, not structure.
+- Caps: RUNGS 4→5, LADDER_MAX $40→$70 (6R of a $9 stop = $54; the 127% fib ext
+  from 3797 = $61, so a $60 cap deleted the only real level overhead).
+- ⚠ **`scen_add()` in `map_analysis` attached NO ladder** — only the playbook's
+  `with_ladder` did, so the three named scenarios showed a single target. Both
+  paths now attach it; a priced setup with no ladder is half a plan.
+- **Name is AYZR** in `map.html` (title/h1/apple-title) AND
+  `manifest.webmanifest` (name/short_name/description) — miss the manifest and
+  the phone's home screen still says MarketDesk.
