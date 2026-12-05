@@ -1,3 +1,33 @@
+## Install + trade push notifications — shipped (2026-12-05)
+
+- ⭐ **Chrome grades the page the owner LANDS on.** Install failed because the
+  first hop is `/login`, and only `app.html` had a manifest. Fix = manifest +
+  icons + install button on the login page. `getInstallabilityErrors: []` on
+  `/login` is the only oracle; the app page passing proves nothing.
+- ⭐ **Empty push = no RFC 8291 encryption, no new dependency.** `push.py` signs
+  the VAPID ES256 JWT in pure stdlib and POSTs a ZERO-LENGTH body. The worker
+  wakes, fetches `/notify.json` with the gate cookie it already has, and builds
+  the text from `open_trades()` — the same journal `_open_card` reads. Nothing
+  user-visible comes from the push: a spoofed push only makes the phone ask.
+- ⭐ **The VAPID key is DERIVED from `GATE_PASSWORD`** — Render's free container
+  has no disk, so a random key at boot orphans every subscription on restart.
+  Changing the password rotates it (old phones 410); no password → `/vapid`
+  answers **503**, never an empty key (that makes `subscribe()` throw garbage).
+- ⭐ **Subscriptions ride in the pinned backup**, restored ONLY when the file is
+  absent — unconditional restore drops a phone that subscribed since.
+- ⭐ **`add_trade` is the ONE funnel**, so the doorbell hangs there;
+  `restore_journal`'s raw SQL keeps it off the restart path for free.
+- ⚠️ **A test that writes a row must repoint `bot.DB_PATH`.** `test_gate.py` did
+  not, and six `note='test'` rows landed in the real journal. Caught only by
+  `--selftest` printing "open trades: 7".
+- ⚠️ **Stale `__pycache__` fakes a broken file** — after breakage-injection,
+  clear it before believing a failure.
+- No playwright in this image: drive Chrome over **CDP** (raw WebSocket +
+  `Runtime.evaluate`; port from `ps aux`). Real proof: FCM 201, and the worker's
+  `getNotifications()` returned the Arabic trade line.
+- Deployed `952a5c2`; `/vapid` 200, `/notify.json` + `/subscribe` 401 to a
+  stranger. Suite 579 → **594**. ruff 44/4/0/1, mypy 3, journal empty.
+
 ## Map page speed + escaping (2026-11-17)
 
 - ⭐ **One page load read the same frame at three depths → three round-trips.**
