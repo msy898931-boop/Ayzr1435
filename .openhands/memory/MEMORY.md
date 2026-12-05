@@ -1692,3 +1692,23 @@ Detail for all of these lives in `MARKETDESK.md`; the daily log is `2026-11-02.m
 - ⚠ **`Render_api_key` 403s; `RENDER_API_KEY_NEW` is the one that works.**
   Also POST `/deploys` returns **202 with an empty body** -- `json.load` on it
   throws. Read the newest deploy from `GET /deploys?limit=1` instead.
+
+## Map: the trade argument on every setup (2026-11-17)
+
+- ⭐ **A price with no reason is a tip.** `_trade_brief()` emits
+  `why/conditions/invalidates/grade/grade_why/gates/dist_pts/dist_atr/waiting`,
+  and it rides on BOTH priced paths — `map_payload()["scenarios"]` AND
+  `map_analysis()["scenarios"|"sell"|"buy"]`. Brief on one = half the page
+  explains itself. An unreachable trigger stays unpriced and gets NO brief
+  (guard `"direction" not in s`, not `not s`).
+- ⭐ **Three ways a grade can lie, all closed:** frames speak first (0/6 ⇒ C
+  however proven the level) · 1 touch is "جديد، مو مُثبت" (proven needs ≥10) ·
+  an entry further than 0.25×ATR(1h) cannot wear an A → B, "طلب معلّق".
+- ⭐ **`daily_analysis(now, m=None)` accepts the tape** `map_payload` already
+  read, so `map_payload()["daily"]["lines"]` is byte-identical to the card.
+- ⚠ **`targets` = the next levels on the path, not a take-profit.** Printing
+  one 148 points away beside a 17-point TP read as the target; the page now
+  filters to levels beyond the TP and labels them "بعد الهدف — لو كمّل".
+- Page order: trades → scenarios → levels → eye → daily → read, with a `.jump`
+  nav. One `tradeCard()` renderer for scenarios + playbook; `paintCard()` for
+  daily/report/read.
