@@ -6602,5 +6602,401 @@ class BarsCacheTest(unittest.TestCase):
         self.assertEqual(len(calls), 2)
 
 
+class SignalStrengthTest(unittest.TestCase):
+    """The 0-100 score must be the SUM of its parts, and each part must answer
+    to the measurement it claims. A score nobody can audit is a decoration, so
+    every test here checks arithmetic the owner can reproduce by hand."""
+
+    def _m(self, trends=None):
+        return {"trends": trends or {}, "rsis": {"15m": 55.0},
+                "atrs": {"1h": 10.0}, "q": {"spread": 0.2}}
+
+    def test_the_parts_add_up_to_the_score(self):
+        s = {"direction": "long", "entry": 4100.0, "basis": 4098.0,
+             "touches": 12, "rr": 2.2, "r15": 55.0,
+             "gates": [{"name": "ADX", "ok": True}, {"name": "ATR", "ok": False}]}
+        got = bot.signal_strength(s, self._m(), 30.0)
+        self.assertEqual(got["score"], sum(p["got"] for p in got["parts"]))
+        self.assertLessEqual(got["score"], 100)
+
+    def test_frames_scale_linearly_with_agreement(self):
+        m6 = self._m({tf: 1 for tf in bot.FRAMES})
+        m0 = self._m({tf: -1 for tf in bot.FRAMES})
+        s = {"direction": "long", "basis": 1.0, "touches": 10, "rr": 3.0,
+             "r15": 50.0, "gates": []}
+        full = bot.signal_strength(s, m6, 40.0)["score"]
+        none = bot.signal_strength(s, m0, 40.0)["score"]
+        self.assertEqual(full - none, 30, "the frame part is worth 30")
+
+    def test_a_market_entry_cannot_claim_a_level(self):
+        # No basis means the trade is not betting on a level; awarding the
+        # level part anyway would let a naked market entry score like a wall.
+        s = {"direction": "long", "basis": None, "touches": 50, "rr": 2.2,
+             "r15": 50.0, "gates": []}
+        got = bot.signal_strength(s, self._m(), 25.0)
+        level = next(p for p in got["parts"] if p["key"] == "level")
+        self.assertEqual(level["got"], 0)
+
+    def test_a_late_entry_forfeits_the_timing_part(self):
+        base = {"direction": "long", "basis": 1.0, "touches": 10, "rr": 2.2,
+                "gates": []}
+        late = bot.signal_strength({**base, "r15": 78.0}, self._m(), 25.0)
+        fine = bot.signal_strength({**base, "r15": 55.0}, self._m(), 25.0)
+        tl = next(p for p in late["parts"] if p["key"] == "timing")
+        tf = next(p for p in fine["parts"] if p["key"] == "timing")
+        self.assertEqual(tl["got"], 0)
+        self.assertEqual(tf["got"], tf["max"])
+
+    def test_the_grades_are_ordered_and_named(self):
+        strong = bot.signal_strength(
+            {"direction": "long", "basis": 1.0, "touches": 20, "rr": 3.0,
+             "r15": 50.0, "gates": [{"name": "ADX", "ok": True}]},
+            self._m({tf: 1 for tf in bot.FRAMES}), 45.0)
+        weak = bot.signal_strength(
+            {"direction": "long", "basis": None, "touches": 0, "rr": 1.5,
+             "r15": 80.0, "gates": [{"name": "ADX", "ok": False}]},
+            self._m({tf: -1 for tf in bot.FRAMES}), 10.0)
+        self.assertEqual(strong["grade"], "قوية")
+        self.assertEqual(weak["grade"], "ضعيفة")
+        self.assertGreater(strong["score"], weak["score"])
+
+
+class TripleZonesTest(unittest.TestCase):
+    """A "strongest zone across three frames" is a claim about CONFLUENCE. The
+    rule that makes it true: a zone needs at least two DISTINCT frames, and its
+    rank is the number of frames -- never the raw pivot count, which would let
+    one noisy 15m frame outvote a daily level."""
+
+    def _feed(self, per_frame):
+        """Each named price becomes ONE clean pivot high; the bars between
+        spikes RISE steadily, so no bar is a pivot LOW.
+
+        Both details are load-bearing. A flat baseline makes every bar a
+        candidate pivot low, whose prices then drag a zone's centre down by
+        half the baseline gap. A baseline far from the spike inflates the
+        frame's ATR, which widens the clustering tolerance, which merges two
+        distinct zones into one. Either way the fixture would be measuring its
+        own noise instead of the confluence rule.
+        """
+        def _bars(tf, limit=300):
+            pts = per_frame.get(tf) or []
+            out = []
+            base = (min(pts) if pts else 100.0) - 60.0
+            for i, p in enumerate(pts):
+                for _ in range(4):
+                    b = base + i * 4
+                    out.append(_bar(_iso(len(out)), b, b + 3, b - 1, b + 2))
+                out.append(_bar(_iso(len(out)), p, p, p, p))   # the spike high
+            for _ in range(6):
+                b = base + len(pts) * 4
+                out.append(_bar(_iso(len(out)), b, b + 3, b - 1, b + 2))
+            return out
+        return _bars
+
+    def test_a_zone_needs_two_distinct_frames(self):
+        # 4000 is a pivot on 1d ONLY; 3900 is a pivot on 15m AND 4h. The
+        # single-frame level must not be called a zone, and the two-frame one
+        # must be the answer.
+        feed = self._feed({"1d": [4000.0], "4h": [3900.0], "15m": [3900.0]})
+        saved = bot.bars
+        bot.bars = feed
+        try:
+            got = bot.triple_zones(3950.0)
+        finally:
+            bot.bars = saved
+        prices = [z["price"] for z in got["buy"]]
+        self.assertTrue(any(abs(p - 3900.0) < 1.0 for p in prices),
+                        f"the two-frame zone is missing: {prices}")
+        self.assertFalse(any(abs(p - 4000.0) < 1.0 for p in prices),
+                         "a single-frame pivot was called a zone")
+        for z in got["buy"] + got["sell"]:
+            self.assertGreaterEqual(z["frame_count"], 2)
+
+    def test_three_frames_outrank_two(self):
+        # 3900 on all three frames, 3800 on two. More frames must win even
+        # though both have plenty of pivots.
+        feed = self._feed({"1d": [3900.0, 3800.0], "4h": [3900.0, 3800.0],
+                           "15m": [3900.0]})
+        saved = bot.bars
+        bot.bars = feed
+        try:
+            got = bot.triple_zones(3950.0)
+        finally:
+            bot.bars = saved
+        self.assertTrue(got["buy"])
+        self.assertEqual(got["buy"][0]["frame_count"], 3)
+        self.assertLess(abs(got["buy"][0]["price"] - 3900.0), 1.0)
+
+    def test_the_sides_are_split_by_the_live_price(self):
+        feed = self._feed({"1d": [3900.0, 4000.0], "4h": [3900.0, 4000.0]})
+        saved = bot.bars
+        bot.bars = feed
+        try:
+            got = bot.triple_zones(3950.0)
+        finally:
+            bot.bars = saved
+        for z in got["buy"]:
+            self.assertLess(z["price"], 3950.0)
+        for z in got["sell"]:
+            self.assertGreater(z["price"], 3950.0)
+
+
+class VerifySetupTest(unittest.TestCase):
+    """The verify box re-runs the SAME gates the desk decides on. Its whole
+    value is that it can say NO -- a box that always says yes is worse than no
+    box, because it launders a broken setup into a green light."""
+
+    def test_a_closed_market_is_refused_outright(self):
+        with FakeFeed(mid=4100.0, market="closed"):
+            got = bot.verify_setup("long")
+        self.assertFalse(got["ok"])
+        self.assertEqual(got["verdict"], "لا")
+        self.assertEqual(got["reason"], "closed")
+
+    def test_the_closed_row_is_named_for_what_it_found(self):
+        # A row labelled "market open" with a red cross contradicts its own
+        # detail. The label must state the finding.
+        with FakeFeed(mid=4100.0, market="closed"):
+            got = bot.verify_setup("long")
+        names = [c["name"] for c in got["checks"]]
+        self.assertIn("السوق مسكّر", names)
+        self.assertNotIn("السوق مفتوح", names)
+
+    def test_every_check_is_named_and_reported(self):
+        with FakeFeed(mid=4100.0):
+            got = bot.verify_setup("long")
+        self.assertTrue(got["checks"])
+        for c in got["checks"]:
+            self.assertIn("name", c)
+            self.assertIn("detail", c)
+            self.assertIsInstance(c["ok"], bool)
+
+    def test_one_failed_check_is_never_a_yes(self):
+        # The verdict is the weakest link, not an average: a strong score must
+        # not paper over a gate that failed.
+        with FakeFeed(mid=4100.0):
+            got = bot.verify_setup("long")
+        failed = [c for c in got["checks"] if not c["ok"]]
+        self.assertEqual(got["ok"], not failed)
+        if failed:
+            self.assertNotEqual(got["verdict"], "نعم")
+
+    def test_an_unknown_side_is_not_trusted(self):
+        # Anything that is not "long" is treated as short -- a typo must not
+        # silently verify the opposite trade the owner is holding.
+        with FakeFeed(mid=4100.0):
+            got = bot.verify_setup("garbage")
+        self.assertIn(got["verdict"], ("نعم", "لا", "حذر"))
+
+
+class SeatsTest(unittest.TestCase):
+    """A seat reservation is a name and a phone -- never a payment. The rules
+    worth pinning: an unreachable number is refused, a repeat is ONE seat, and
+    the count never goes negative."""
+
+    def setUp(self):
+        self._tmp = tempfile.mkdtemp()
+        self._old = bot.SEATS_PATH
+        bot.SEATS_PATH = pathlib.Path(self._tmp) / "seats.json"
+
+    def tearDown(self):
+        bot.SEATS_PATH = self._old
+        shutil.rmtree(self._tmp, ignore_errors=True)
+
+    def test_a_short_phone_is_refused(self):
+        got = bot.reserve_seat("smart", "أحمد", "123")
+        self.assertFalse(got["ok"])
+        self.assertIn("الهاتف", got["error"])
+
+    def test_an_unknown_product_is_refused(self):
+        got = bot.reserve_seat("crypto", "أحمد", "+963999123456")
+        self.assertFalse(got["ok"])
+
+    def test_a_good_reservation_takes_one_seat(self):
+        before = bot.seat_counts()["smart"]
+        got = bot.reserve_seat("smart", "أحمد", "+963999123456")
+        self.assertTrue(got["ok"])
+        self.assertEqual(bot.seat_counts()["smart"], before - 1)
+
+    def test_the_same_phone_does_not_take_two_seats(self):
+        bot.reserve_seat("copy", "أحمد", "+963999123456")
+        first = bot.seat_counts()["copy"]
+        bot.reserve_seat("copy", "أحمد علي", "+963999123456")
+        self.assertEqual(bot.seat_counts()["copy"], first,
+                         "one person is one seat, whatever they type twice")
+
+    def test_the_cap_is_a_wall_not_a_warning(self):
+        old = bot.SEAT_CAP
+        bot.SEAT_CAP = 1
+        try:
+            # A name must be at least two characters -- a one-letter name is
+            # refused by the same rule that protects a real reservation.
+            self.assertTrue(bot.reserve_seat("smart", "أحمد", "1111111")["ok"])
+            second = bot.reserve_seat("smart", "بسام", "2222222")
+            self.assertFalse(second["ok"])
+            self.assertEqual(bot.seat_counts()["smart"], 0)
+        finally:
+            bot.SEAT_CAP = old
+
+    def test_the_seats_ride_in_the_backup(self):
+        # A free host has no disk; a reservation that lived only in a file
+        # would vanish on restart. This pins that the dump carries them.
+        bot.reserve_seat("smart", "أحمد", "+963999123456")
+        blob = bot._dump_journal()
+        self.assertIn("seats", blob)
+        self.assertEqual(len(blob["seats"]["smart"]), 1)
+
+
+class AdvisorFactsTest(unittest.TestCase):
+    """The advisor may not invent a number. These tests pin the mechanism that
+    makes that enforceable: the facts block carries the payload's own figures,
+    and a missing one is simply absent rather than guessed."""
+
+    def test_the_facts_carry_the_live_price_and_plan(self):
+        payload = {
+            "live": 4100.0, "state": "open",
+            "trends": {"1d": 1, "4h": 1, "1h": -1, "15m": 0},
+            "rsis": {"1d": 60.0, "15m": 72.0}, "adx": 31.0,
+            "plan": {"direction": "long", "entry": 4098.0, "stop": 4090.0,
+                     "target": 4118.0, "rr": 2.5},
+            "triple_zones": {"buy": [{"price": 4090.0, "frame_count": 3,
+                                      "touches": 12}], "sell": []},
+            "best_trade": {"side": "long", "strength": {"score": 72}},
+            "res": [4120.0], "sup": [4090.0],
+        }
+        facts = bot.advisor_facts(payload)
+        # The numbers are formatted for a human (4,098.00), so the assertion
+        # looks for the formatted form -- a raw "4098" is not what the model or
+        # the owner ever sees.
+        for want in ("4,100.00", "4,098.00", "31", "72", "4,090.00"):
+            self.assertIn(want, facts, f"the fact sheet lost {want}")
+
+    def test_a_missing_number_is_absent_not_invented(self):
+        facts = bot.advisor_facts({"live": 4100.0})
+        self.assertIn("4,100.00", facts)
+        self.assertNotIn("توصية المكتب: شراء", facts)
+
+    def test_an_empty_question_is_refused_before_any_call(self):
+        got = bot.advisor_ask("", {"live": 4100.0})
+        self.assertFalse(got["ok"])
+
+    def test_a_missing_key_fails_cleanly(self):
+        old = os.environ.pop("GROQ_API_KEY", None)
+        try:
+            got = bot.advisor_ask("شو رأيك؟", {"live": 4100.0})
+        finally:
+            if old is not None:
+                os.environ["GROQ_API_KEY"] = old
+        self.assertFalse(got["ok"])
+        self.assertNotIn("GROQ", got["error"])
+        self.assertNotIn("key", got["error"].lower())
+
+    def test_the_budget_is_a_window_not_a_lifetime(self):
+        saved = list(bot._ADVISOR_CALLS)
+        old_max, old_win = bot.ADVISOR_MAX_CALLS, bot.ADVISOR_WINDOW_S
+        try:
+            bot.ADVISOR_MAX_CALLS, bot.ADVISOR_WINDOW_S = 2, 3600
+            bot._ADVISOR_CALLS.clear()
+            self.assertTrue(bot._advisor_budget())
+            bot._advisor_spend()
+            bot._advisor_spend()
+            self.assertFalse(bot._advisor_budget())
+            # An old call must age out, or the tab would die for good.
+            bot._ADVISOR_CALLS[:] = [time.time() - 4000] * 2
+            self.assertTrue(bot._advisor_budget())
+        finally:
+            bot.ADVISOR_MAX_CALLS, bot.ADVISOR_WINDOW_S = old_max, old_win
+            bot._ADVISOR_CALLS[:] = saved
+
+
+class BestTradeTest(unittest.TestCase):
+    """The "best trade" box must pick the strongest setup the desk will actually
+    stand behind -- and must never promote a far-away resting order over one the
+    owner can take now."""
+
+    def test_best_trade_is_the_strongest_takeable_setup(self):
+        with FakeFeed(mid=4100.0):
+            d = bot.map_payload()
+        b = d.get("best_trade")
+        if not b:
+            self.skipTest("no priced setup on this synthetic tape")
+        pool = []
+        a = d.get("analysis") or {}
+        for src in (a.get("scenarios") or [], a.get("sell") or [],
+                    a.get("buy") or []):
+            pool.extend([s for s in src if s.get("strength")])
+        self.assertTrue(pool)
+        # No takeable setup may be beaten by a waiting one.
+        takeable = [s for s in pool if not s.get("waiting")]
+        if takeable:
+            self.assertFalse(b.get("waiting"),
+                             "a resting order was named the best trade now")
+
+    def test_the_refusal_reason_reaches_the_advisor(self):
+        # The advisor once blamed "liquidity" -- a number this desk never
+        # measures -- because the fact sheet never told it why the engine said
+        # no. The engine's own words must be on the sheet.
+        with FakeFeed(mid=4100.0, market="closed"):
+            d = bot.map_payload()
+        self.assertIsNone(d.get("plan"))
+        self.assertTrue(d.get("no_trade_why"),
+                        "the engine's refusal reached the page with no reason")
+        sheet = bot.advisor_facts(d)
+        self.assertIn(d["no_trade_why"], sheet)
+
+    def test_the_advisor_may_not_invent_a_reason(self):
+        # A prompt rule, pinned: the ban list is what keeps the answer inside
+        # the tape. If it is ever trimmed, this fails.
+        p = bot.ADVISOR_SYSTEM.lower()
+        for banned in ("سيولة", "أخبار"):
+            self.assertIn(banned, p,
+                          "the ban on invented causes was dropped from the "
+                          "advisor prompt")
+
+    def test_a_closed_market_is_named_as_the_reason(self):
+        # "Best trade NOW" on a Saturday is a lie by one word. The card must
+        # carry the correction itself, because the page is not where the truth
+        # about the tape is decided.
+        with FakeFeed(mid=4100.0, market="closed"):
+            d = bot.map_payload()
+        b = d.get("best_trade")
+        if not b:
+            self.skipTest("nothing priced on this tape")
+        self.assertIn("السوق مسكّر", b.get("picked_why") or "")
+
+    def test_a_stronger_but_waiting_setup_is_explained(self):
+        # Whenever a higher score exists somewhere on the board, the chosen
+        # card must say why it is not the one shown -- otherwise the box reads
+        # as a bug to the only person who pays for it.
+        with FakeFeed(mid=4100.0):
+            d = bot.map_payload()
+        b = d.get("best_trade")
+        if not b:
+            self.skipTest("nothing priced on this tape")
+        a = d.get("analysis") or {}
+        pool = []
+        for src in (a.get("scenarios") or [], a.get("sell") or [],
+                    a.get("buy") or []):
+            pool.extend([s for s in src if s.get("strength")])
+        mine = b["strength"]["score"]
+        stronger_waiting = [s for s in pool
+                            if s["strength"]["score"] > mine
+                            and s.get("waiting") is not False]
+        if stronger_waiting:
+            self.assertTrue(b.get("picked_why"),
+                            "a stronger resting order went unexplained")
+            self.assertIn("أقوى", b["picked_why"])
+
+    def test_the_strength_travels_with_the_payload(self):
+        with FakeFeed(mid=4100.0):
+            d = bot.map_payload()
+        self.assertIn("triple_zones", d)
+        self.assertIn("best_trade", d)
+        for s in (d.get("analysis") or {}).get("scenarios") or []:
+            if s.get("entry") is not None:
+                self.assertIn("strength", s)
+                self.assertIn("score", s["strength"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

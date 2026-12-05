@@ -29,6 +29,7 @@ import os
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -46,6 +47,7 @@ CHART_CACHE_S = 20   # the candle chart reads one frame; a slightly longer cache
 PRICE_CACHE_S = 2    # the price is one light call; let it feel near-instant
 MAP_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "map.html")
 COMPARE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "comparison.html")
+APP_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.html")
 GATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gate.html")
 MANIFEST_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                              "manifest.webmanifest")
@@ -244,8 +246,66 @@ class Health(BaseHTTPRequestHandler):
             return True
         return path.startswith("/icons/")
 
+    def _json_body(self, cap: int = 8192) -> dict | None:
+        """Read a small JSON body, or None when it is malformed/oversized."""
+        try:
+            length = min(int(self.headers.get("Content-Length") or 0), cap)
+            raw = self.rfile.read(length) if length else b"{}"
+            body = json.loads(raw or b"{}")
+        except Exception:  # noqa: BLE001 - a bad body is a 400, not a crash
+            return None
+        return body if isinstance(body, dict) else None
+
+    def _post_ask(self) -> None:
+        body = self._json_body()
+        if body is None:
+            self._send(400, {"error": "طلب غير صالح"})
+            return
+        q = str(body.get("q") or "")
+        # The advisor is grounded in the SAME cached payload the page shows, so
+        # an answer can never quote a price the page is not displaying. A cache
+        # miss builds one read; the ask path is not the hot path.
+        try:
+            payload = json.loads(map_json().decode())
+        except Exception:  # noqa: BLE001 - a dead read must not 500 the tab
+            payload = {}
+        res = desk.advisor_ask(q, payload)
+        if res.get("ok"):
+            self._send(200, {"answer": res["answer"]})
+        else:
+            self._send(429 if "مشغول" in str(res.get("error")) else 400,
+                       {"error": res.get("error") or "ما قدرت أجاوب"})
+
+    def _post_reserve(self) -> None:
+        body = self._json_body()
+        if body is None:
+            self._send(400, {"error": "طلب غير صالح"})
+            return
+        res = desk.reserve_seat(
+            str(body.get("kind") or ""),
+            str(body.get("name") or ""),
+            str(body.get("phone") or ""),
+            str(body.get("email") or ""))
+        if res.get("ok"):
+            self._send(200, {"ok": True, "left": res.get("left")})
+        else:
+            self._send(400, {"error": res.get("error") or "ما انحفظ الحجز"})
+
     def do_POST(self) -> None:  # noqa: N802 - http.server API
         path = self.path.split("?")[0].rstrip("/") or "/"
+        if path in ("/ask", "/reserve"):
+            # Both are behind the SAME gate as the pages that call them: a
+            # stranger with the URL must not be able to spend the advisor budget
+            # or write rows into the waiting list. The gate cookie is the whole
+            # authorisation model this desk has, so it is checked here too.
+            if not self._allowed(path) and not _gate_ok(self._cookie()):
+                self._send(401, {"error": "login required"})
+                return
+            if path == "/ask":
+                self._post_ask()
+            else:
+                self._post_reserve()
+            return
         if path != "/gate":
             self._send(404, {"error": "not found"})
             return
@@ -294,6 +354,42 @@ class Health(BaseHTTPRequestHandler):
             return
         if path == "/map.json":
             self._send_raw(200, "application/json; charset=utf-8", map_json())
+            return
+        if path == "/app":
+            # The tabbed app shell. It reads the SAME /map.json the map page
+            # reads, so the home boxes and the map cannot disagree.
+            try:
+                with open(APP_PATH, "rb") as fh:
+                    self._send_raw(200, "text/html; charset=utf-8", fh.read())
+            except Exception as exc:  # noqa: BLE001
+                self._send(500, {"error": f"app page missing: {exc}"})
+            return
+        if path == "/seats":
+            self._send(200, desk.seat_counts())
+            return
+        if path == "/verify":
+            # The verify box: the SAME gates plan_check applies, re-run now.
+            # The side comes from the query string because the page verifies
+            # the setup it is currently showing.
+            qs = self.path.partition("?")[2]
+            params = {}
+            for pair in qs.split("&"):
+                k, _, v = pair.partition("=")
+                if k:
+                    params[k] = urllib.parse.unquote_plus(v)
+            side = (params.get("side") or "long").lower()
+            if side not in ("long", "short"):
+                side = "long"
+            entry = params.get("entry")
+            try:
+                at = float(entry) if entry else None
+            except ValueError:
+                at = None
+            try:
+                self._send(200, desk.verify_setup(side, at))
+            except Exception as exc:  # noqa: BLE001 - never leak the internals
+                print(f"verify failed: {type(exc).__name__}", flush=True)
+                self._send(500, {"error": "ما قدرت أتحقق هلّق"})
             return
         if path == "/chart.json":
             self._send_raw(200, "application/json; charset=utf-8", chart_json())
@@ -348,10 +444,11 @@ class Health(BaseHTTPRequestHandler):
                 self._send(500, {"error": f"comparison page missing: {exc}"})
             return
         if path == "/":
-            # The desk is the front door now, not a JSON blob. A friend who
-            # types the bare URL lands on the map (or on /login via the gate).
+            # The tabbed app is the front door now. The map is still one tap
+            # away (its own tab), and /map still answers on its own, so an old
+            # bookmark or the installed icon keeps working.
             self._send_raw(302, "text/html; charset=utf-8", b"",
-                           {"Location": "/map"})
+                           {"Location": "/app"})
             return
         if path == "/health":
             # Liveness is the whole point of this endpoint, so it must answer

@@ -1,0 +1,647 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>AYZR — الذهب</title>
+<meta name="description" content="AYZR — تحليل الذهب اللحظي: أفضل صفقة، أقوى مناطق البيع والشراء، الإشارات، والمستشار.">
+<meta name="theme-color" content="#0b0f14">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="AYZR">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+<style>
+  :root {
+    color-scheme: dark;
+    --bg:#0b0f14; --card:#161b22; --card2:#12171e; --line:#30363d;
+    --txt:#e6edf3; --mut:#8b949e; --gold:#e3b341; --up:#3fb950; --dn:#f85149;
+    --nav-h:64px;
+  }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { margin:0; padding:0; }
+  body {
+    font-family:system-ui,"Segoe UI",Tahoma,sans-serif;
+    background:var(--bg); color:var(--txt); line-height:1.6;
+    padding-bottom:calc(var(--nav-h) + env(safe-area-inset-bottom, 0px));
+    overscroll-behavior-y:contain;
+  }
+
+  /* ---- the welcome bar, on every tab ---- */
+  .hello {
+    position:sticky; top:0; z-index:20;
+    background:linear-gradient(180deg,#0b0f14 70%,rgba(11,15,20,.92));
+    border-bottom:1px solid var(--line);
+    padding:12px 16px 10px;
+    backdrop-filter:blur(8px);
+  }
+  .hello .row { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+  .hello h1 { font-size:17px; margin:0; font-weight:800; letter-spacing:.2px; }
+  .hello h1 span { color:var(--gold); }
+  .tick { font-variant-numeric:tabular-nums; font-weight:800; font-size:16px; }
+  .tick .dot { display:inline-block; width:7px; height:7px; border-radius:50%;
+    background:var(--up); margin-inline-end:6px; animation:pulse 1.8s infinite; }
+  @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.25} }
+  .sub { font-size:11.5px; color:var(--mut); margin-top:2px; }
+
+  .wrap { padding:14px 14px 8px; max-width:820px; margin:0 auto; }
+  .tab { display:none; }
+  .tab.on { display:block; animation:fade .18s ease; }
+  @keyframes fade { from{opacity:0; transform:translateY(4px)} to{opacity:1; transform:none} }
+
+  /* ---- boxes ---- */
+  .box {
+    background:var(--card); border:1px solid var(--line); border-radius:16px;
+    padding:16px; margin-bottom:14px;
+  }
+  .box > h2 {
+    font-size:14.5px; margin:0 0 12px; color:var(--mut); font-weight:700;
+    display:flex; align-items:center; gap:8px;
+  }
+  .box > h2 .ico { font-size:16px; }
+
+  /* ---- signal strength ---- */
+  .str { display:flex; align-items:center; gap:12px; margin:4px 0 10px; }
+  .str .num { font-size:34px; font-weight:900; line-height:1;
+    font-variant-numeric:tabular-nums; }
+  .str .of { font-size:13px; color:var(--mut); }
+  .bar { height:9px; border-radius:99px; background:#0d1117;
+    border:1px solid var(--line); overflow:hidden; margin:8px 0 4px; }
+  .bar > i { display:block; height:100%; border-radius:99px; transition:width .4s; }
+  .parts { display:grid; grid-template-columns:1fr 1fr; gap:4px 12px; margin-top:8px; }
+  .part { display:flex; justify-content:space-between; font-size:11.5px;
+    color:var(--mut); border-bottom:1px dashed #21262d; padding:2px 0; }
+  .part b { color:var(--txt); font-variant-numeric:tabular-nums; }
+  .part.zero b { color:var(--dn); }
+
+  /* ---- trade rows ---- */
+  .kv { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; margin:10px 0; }
+  .kv > div { background:var(--card2); border:1px solid var(--line);
+    border-radius:10px; padding:8px 6px; text-align:center; }
+  .kv .l { display:block; font-size:10.5px; color:var(--mut); margin-bottom:2px; }
+  .kv .v { display:block; font-size:14px; font-weight:800;
+    font-variant-numeric:tabular-nums; }
+  .v.up { color:var(--up); } .v.dn { color:var(--dn); }
+
+  .side { display:inline-block; font-size:11px; font-weight:800; padding:2px 9px;
+    border-radius:99px; }
+  .side.long { background:rgba(63,185,80,.15); color:var(--up); }
+  .side.short { background:rgba(248,81,73,.15); color:var(--dn); }
+
+  ul.lad { list-style:none; margin:8px 0 0; padding:0; }
+  ul.lad li { font-size:12px; padding:3px 0; border-bottom:1px solid #1c2128;
+    display:flex; justify-content:space-between; gap:8px; }
+  ul.lad li .g { color:var(--up); font-weight:700; white-space:nowrap; }
+
+  .note { font-size:12px; color:var(--mut); margin-top:8px; }
+  .warn { background:rgba(227,179,65,.08); border:1px solid rgba(227,179,65,.3);
+    border-radius:10px; padding:10px 12px; font-size:12.5px; margin-top:10px; }
+
+  /* ---- zones ---- */
+  .zone { display:flex; align-items:center; gap:10px; padding:9px 12px;
+    border-radius:11px; margin:6px 0; font-size:13px; }
+  .zone.buy { background:rgba(63,185,80,.08); border-right:3px solid var(--up); }
+  .zone.sell { background:rgba(248,81,73,.08); border-right:3px solid var(--dn); }
+  .zone .p { font-weight:800; font-variant-numeric:tabular-nums; font-size:15px; }
+  .zone .f { margin-inline-start:auto; font-size:10.5px; color:var(--mut);
+    text-align:left; line-height:1.35; }
+  .chips { display:flex; gap:4px; }
+  .chip { font-size:9.5px; padding:1px 6px; border-radius:99px;
+    background:#21262d; color:var(--txt); font-weight:700; }
+  .chip.x3 { background:rgba(227,179,65,.2); color:var(--gold); }
+
+  /* ---- verify ---- */
+  .checks { margin-top:10px; }
+  .chk { display:flex; gap:9px; align-items:flex-start; font-size:12.5px;
+    padding:6px 0; border-bottom:1px solid #1c2128; }
+  .chk .m { flex:0 0 18px; font-size:13px; }
+  .chk .t { flex:1; }
+  .chk .d { color:var(--mut); font-size:11px; display:block; }
+  .verdict { font-size:16px; font-weight:900; padding:12px; border-radius:12px;
+    text-align:center; margin-top:10px; }
+  .verdict.ok { background:rgba(63,185,80,.12); color:var(--up);
+    border:1px solid rgba(63,185,80,.35); }
+  .verdict.no { background:rgba(248,81,73,.12); color:var(--dn);
+    border:1px solid rgba(248,81,73,.35); }
+  .verdict.mid { background:rgba(227,179,65,.12); color:var(--gold);
+    border:1px solid rgba(227,179,65,.35); }
+
+  /* ---- buttons ---- */
+  .btn { display:block; width:100%; padding:13px; font-size:15px; font-weight:800;
+    border:0; border-radius:12px; cursor:pointer; font-family:inherit;
+    background:var(--gold); color:#0b0f14; margin-top:10px; }
+  .btn:active { transform:translateY(1px); }
+  .btn:disabled { opacity:.5; cursor:default; }
+  .btn.ghost { background:transparent; color:var(--txt); border:1px solid var(--line); }
+  .btn.sm { width:auto; display:inline-block; padding:8px 16px; font-size:13px;
+    margin:0; }
+
+  /* ---- subscribe CTA ---- */
+  .cta { background:linear-gradient(135deg,#1a2330,#0f1720);
+    border:1px solid rgba(227,179,65,.35); border-radius:16px; padding:18px;
+    text-align:center; margin-bottom:14px; }
+  .cta h3 { margin:0 0 6px; font-size:16px; color:var(--gold); }
+  .cta p { margin:0 0 4px; font-size:12.5px; color:var(--mut); }
+
+  /* ---- advisor chat ---- */
+  .chat { display:flex; flex-direction:column; gap:9px; min-height:180px;
+    max-height:52vh; overflow-y:auto; padding:4px 2px; }
+  .msg { max-width:88%; padding:9px 13px; border-radius:14px; font-size:13.5px;
+    white-space:pre-wrap; word-break:break-word; }
+  .msg.me { align-self:flex-start; background:#1f6feb; color:#fff;
+    border-bottom-right-radius:4px; }
+  .msg.ai { align-self:flex-end; background:var(--card2); border:1px solid var(--line);
+    border-bottom-left-radius:4px; }
+  .msg.sys { align-self:center; background:transparent; color:var(--mut);
+    font-size:11.5px; text-align:center; }
+  .ask { display:flex; gap:8px; margin-top:10px; }
+  .ask input { flex:1; padding:12px 14px; font-size:15px; border-radius:12px;
+    border:1px solid var(--line); background:#0d1117; color:var(--txt);
+    font-family:inherit; outline:none; }
+  .ask input:focus { border-color:var(--gold); }
+  .ask button { flex:0 0 auto; width:52px; border:0; border-radius:12px;
+    background:var(--gold); color:#0b0f14; font-size:19px; cursor:pointer; }
+  .ask button:disabled { opacity:.45; }
+  .quick { display:flex; flex-wrap:wrap; gap:6px; margin-top:9px; }
+  .quick button { background:var(--card2); border:1px solid var(--line);
+    color:var(--txt); font-size:11.5px; padding:6px 11px; border-radius:99px;
+    cursor:pointer; font-family:inherit; }
+
+  /* ---- invest products ---- */
+  .prod { background:var(--card2); border:1px solid var(--line);
+    border-radius:14px; padding:14px; margin-bottom:11px; }
+  .prod h4 { margin:0 0 4px; font-size:14.5px; }
+  .prod p { margin:0 0 8px; font-size:12px; color:var(--mut); }
+  .seats { display:flex; align-items:center; gap:8px; font-size:11.5px;
+    color:var(--mut); margin-bottom:8px; }
+  .seats .n { color:var(--gold); font-weight:800; font-size:13px; }
+  .field { margin-bottom:9px; }
+  .field label { display:block; font-size:11.5px; color:var(--mut); margin-bottom:4px; }
+  .field input { width:100%; padding:11px 13px; font-size:14px; border-radius:10px;
+    border:1px solid var(--line); background:#0d1117; color:var(--txt);
+    font-family:inherit; outline:none; }
+  .field input:focus { border-color:var(--gold); }
+  .ok-msg { background:rgba(63,185,80,.1); border:1px solid rgba(63,185,80,.3);
+    color:var(--up); border-radius:10px; padding:10px; font-size:12.5px;
+    margin-top:9px; text-align:center; }
+
+  /* ---- map iframe ---- */
+  #mapframe { width:100%; height:calc(100vh - var(--nav-h) - 96px);
+    border:0; border-radius:0; display:block; }
+  .mapwrap { margin:-14px -14px 0; }
+
+  /* ---- bottom nav ---- */
+  nav.tabs {
+    position:fixed; inset-inline:0; bottom:0; z-index:30;
+    height:calc(var(--nav-h) + env(safe-area-inset-bottom, 0px));
+    padding-bottom:env(safe-area-inset-bottom, 0px);
+    background:rgba(13,17,23,.97); border-top:1px solid var(--line);
+    display:grid; grid-template-columns:repeat(5,1fr);
+    backdrop-filter:blur(10px);
+  }
+  nav.tabs button {
+    background:none; border:0; color:var(--mut); font-family:inherit;
+    font-size:10.5px; display:flex; flex-direction:column; align-items:center;
+    justify-content:center; gap:3px; cursor:pointer; padding:0;
+    transition:color .15s;
+  }
+  nav.tabs button .i { font-size:19px; line-height:1; }
+  nav.tabs button.on { color:var(--gold); }
+  nav.tabs button.on .i { transform:translateY(-1px); }
+
+  .empty { text-align:center; color:var(--mut); font-size:12.5px; padding:18px 0; }
+  .spin { display:inline-block; width:15px; height:15px; border:2px solid var(--line);
+    border-top-color:var(--gold); border-radius:50%; animation:sp .7s linear infinite;
+    vertical-align:-2px; margin-inline-end:7px; }
+  @keyframes sp { to { transform:rotate(360deg) } }
+</style>
+</head>
+<body>
+
+<header class="hello">
+  <div class="row">
+    <h1>أهلا وسهلا بكم مع <span>AYZR</span></h1>
+    <div class="tick"><span class="dot"></span><span id="px">—</span></div>
+  </div>
+  <div class="sub" id="sub">—</div>
+</header>
+
+<main class="wrap">
+
+  <!-- ============ 1. الرئيسية ============ -->
+  <section class="tab on" id="t-home">
+    <div class="box" id="b-best">
+      <h2><span class="ico">🎯</span> أفضل صفقة الآن</h2>
+      <div class="empty"><span class="spin"></span>عم أقرأ السوق…</div>
+    </div>
+
+    <div class="box" id="b-zones">
+      <h2><span class="ico">🧱</span> أقوى مناطق الشراء والبيع — M15 + H4 + 1D</h2>
+      <div class="empty"><span class="spin"></span>عم أجمّع الفريمات…</div>
+    </div>
+
+    <div class="box" id="b-verify">
+      <h2><span class="ico">✅</span> تحقّق من التوصية قبل الدخول</h2>
+      <div class="empty">اضغط «تحقّق» — بفحص كل بوابة بنفس محرّك القرار، وأقولك التوصية لسا صحيحة ولا انكسرت.</div>
+      <button class="btn" id="vbtn">تحقّق من التوصية الآن</button>
+      <div id="vout"></div>
+    </div>
+
+    <div class="cta">
+      <h3>⭐ اشترك الآن للتحليلات غير المحدودة</h3>
+      <p>إشارات لحظية بوقف وأهداف وقوة من ١٠٠ · مستشار يجاوبك عالذهب · تنبيهات أول ما تتحقق الشروط</p>
+      <button class="btn" onclick="go('invest')">احجز مقعدك</button>
+    </div>
+  </section>
+
+  <!-- ============ 2. الإشارات ============ -->
+  <section class="tab" id="t-sig">
+    <div class="box">
+      <h2><span class="ico">📡</span> الإشارات — الشروط محقّقة الآن</h2>
+      <div class="sub" style="margin-bottom:10px">كل إشارة معها وقف وأهداف وقوة من ١٠٠. ما تنشر إشارة ما حقّقت شروطها.</div>
+      <div id="siglist"><div class="empty"><span class="spin"></span>عم أفحص الشروط…</div></div>
+    </div>
+  </section>
+
+  <!-- ============ 3. المستشار ============ -->
+  <section class="tab" id="t-adv">
+    <div class="box">
+      <h2><span class="ico">🧠</span> المستشار — اسأل عن الذهب</h2>
+      <div class="sub" style="margin-bottom:8px">يجاوب من أرقام المحرّك الحيّة — السعر والمستويات والفريمات. ما يخترع رقم من عندو.</div>
+      <div class="chat" id="chat">
+        <div class="msg sys">اسألني عن XAUUSD — الاتجاه، المستويات، وين تدخل، وليش.</div>
+      </div>
+      <div class="quick">
+        <button onclick="ask('شو رأيك بالذهب هلّق؟')">شو رأيك هلّق؟</button>
+        <button onclick="ask('وين أقوى دعم ومقاومة؟')">أقوى دعم ومقاومة</button>
+        <button onclick="ask('شو أحسن مكان للدخول؟')">أحسن مكان للدخول</button>
+        <button onclick="ask('ليش ما في صفقة؟')">ليش ما في صفقة؟</button>
+      </div>
+      <div class="ask">
+        <input id="q" placeholder="اكتب سؤالك…" autocomplete="off"
+               onkeydown="if(event.key==='Enter')ask()">
+        <button id="send" onclick="ask()">➤</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 4. الاستثمار ============ -->
+  <section class="tab" id="t-invest">
+    <div class="box">
+      <h2><span class="ico">💼</span> الاستثمار الذكي</h2>
+      <div class="prod">
+        <h4>الاستثمار الذكي</h4>
+        <p>محفظة تُدار بنفس محرّك القرار اللي بتشوفو هون — نفس المستويات، نفس الوقف، نفس الانضباط. بدل ما تتداول بنفسك، المحرّك يدير المخاطرة عنك.</p>
+        <div class="seats">المقاعد المتاحة: <span class="n" id="seats-smart">—</span></div>
+        <button class="btn ghost sm" onclick="showSeat('smart')">احجز مقعد</button>
+      </div>
+    </div>
+
+    <div class="box">
+      <h2><span class="ico">🔁</span> اشتراك الناسخ</h2>
+      <div class="prod">
+        <h4>الناسخ — صفقاتي تنعكس على حسابك</h4>
+        <p>كل صفقة يفتحها المكتب تنسخ على حسابك تلقائياً بنفس الوقف والأهداف. إنت تختار حجم المخاطرة، والباقي علينا.</p>
+        <div class="seats">المقاعد المتاحة: <span class="n" id="seats-copy">—</span></div>
+        <button class="btn ghost sm" onclick="showSeat('copy')">احجز مقعد</button>
+      </div>
+    </div>
+
+    <div class="box" id="seatbox" style="display:none">
+      <h2><span class="ico">📝</span> حجز مقعد</h2>
+      <div class="field"><label>الاسم</label>
+        <input id="s-name" placeholder="اسمك"></div>
+      <div class="field"><label>رقم الهاتف (واتساب)</label>
+        <input id="s-phone" placeholder="+963…" inputmode="tel"></div>
+      <div class="field"><label>البريد الإلكتروني (اختياري)</label>
+        <input id="s-mail" placeholder="you@mail.com" inputmode="email"></div>
+      <button class="btn" id="s-send" onclick="reserve()">أرسل الحجز</button>
+      <div id="s-out"></div>
+      <div class="warn" style="margin-top:12px">
+        ℹ️ الحجز يعني إنك سجّلت اهتمامك بمقعد — ما في دفع ولا تحويل فلوس بهالصفحة.
+        رح نتواصل معك لما يصير المقعد جاهز.
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 5. الخريطة ============ -->
+  <section class="tab" id="t-map">
+    <div class="mapwrap"><iframe id="mapframe" data-src="/map" title="خريطة AYZR"></iframe></div>
+  </section>
+
+</main>
+
+<nav class="tabs">
+  <button class="on" data-t="home" onclick="go('home')"><span class="i">🏠</span>الرئيسية</button>
+  <button data-t="sig" onclick="go('sig')"><span class="i">📡</span>الإشارات</button>
+  <button data-t="adv" onclick="go('adv')"><span class="i">🧠</span>المستشار</button>
+  <button data-t="invest" onclick="go('invest')"><span class="i">💼</span>الاستثمار</button>
+  <button data-t="map" onclick="go('map')"><span class="i">🗺️</span>الخريطة</button>
+</nav>
+
+<script>
+const F = v => v==null ? "—" : (Math.round(v*100)/100).toLocaleString("en-US");
+const esc = s => String(s==null?"":s).replace(/[&<>"']/g, c =>
+  ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const T = { "1d":"1د","4h":"4س","1h":"1س","30m":"30د","15m":"15د","5m":"5د" };
+
+let DATA = null;          // the last good payload
+let CUR_TAB = "home";
+let MAP_LOADED = false;
+
+/* ---------- tabs ---------- */
+function go(t){
+  CUR_TAB = t;
+  document.querySelectorAll(".tab").forEach(el =>
+    el.classList.toggle("on", el.id === "t-" + t));
+  document.querySelectorAll("nav.tabs button").forEach(b =>
+    b.classList.toggle("on", b.dataset.t === t));
+  // The map is an iframe on purpose: it is the SAME page the bot serves, so
+  // loading it once and keeping it alive means the map can never drift from
+  // this shell -- and it does not re-read the tape every time he taps a tab.
+  if (t === "map" && !MAP_LOADED){
+    const f = document.getElementById("mapframe");
+    f.src = f.dataset.src;
+    MAP_LOADED = true;
+  }
+  window.scrollTo({top:0, behavior:"instant"});
+}
+
+/* ---------- strength ---------- */
+function strColor(n){ return n >= 75 ? "#3fb950" : n >= 50 ? "#e3b341" : "#f85149"; }
+function strengthBlock(st){
+  if (!st) return "";
+  const c = strColor(st.score);
+  const parts = (st.parts||[]).map(p => `
+    <div class="part ${p.got===0?'zero':''}">
+      <span>${esc(p.label)} <span style="opacity:.65">${esc(p.val)}</span></span>
+      <b>${p.got}/${p.max}</b>
+    </div>`).join("");
+  return `
+    <div class="str">
+      <div class="num" style="color:${c}">${st.score}</div>
+      <div>
+        <div class="of">من ١٠٠ — <b style="color:${c}">${esc(st.grade)}</b></div>
+        <div class="of" style="font-size:10.5px">مجموع ستة قياسات، تحت كل واحد رقمه</div>
+      </div>
+    </div>
+    <div class="bar"><i style="width:${st.score}%;background:${c}"></i></div>
+    <div class="parts">${parts}</div>`;
+}
+
+/* ---------- one trade card ---------- */
+function tradeCard(s, opts){
+  const o = opts || {};
+  const isLong = (s.side || s.direction) === "long";
+  const lad = (s.ladder && s.ladder.length) ? `
+    <ul class="lad">${s.ladder.map((r,i)=>`
+      <li><span><b>${i+1}) ${F(r.level)}</b> <span style="color:var(--mut)">${esc(r.why||"")}</span></span>
+      <span class="g">+$${r.gain_usd!=null?r.gain_usd.toFixed(0):"—"}</span></li>`).join("")}
+    </ul>` : "";
+  const why = (s.why && s.why.length)
+    ? `<div class="note"><b>ليش:</b> ${s.why.map(esc).join(" · ")}</div>` : "";
+  const kill = (s.invalidates && s.invalidates.length)
+    ? `<div class="note"><b>شو يلغيها:</b> ${esc(s.invalidates[0])}</div>` : "";
+  return `
+    <div class="box" style="margin-bottom:12px">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+        <span class="side ${isLong?'long':'short'}">${isLong?'شراء 🟢':'بيع 🔴'}</span>
+        <b style="font-size:13.5px">${esc(o.title || s.name || "")}</b>
+        ${s.grade?`<span style="margin-inline-start:auto;font-size:11px;color:var(--mut)">درجة ${esc(s.grade)}</span>`:""}
+      </div>
+      ${strengthBlock(s.strength)}
+      <div class="kv">
+        <div><span class="l">الدخول</span><span class="v">${F(s.entry!=null?s.entry:s.trigger)}</span></div>
+        <div><span class="l">الوقف</span><span class="v dn">${F(s.stop)}</span></div>
+        <div><span class="l">الهدف</span><span class="v up">${F(s.target)}</span></div>
+        <div><span class="l">R:R</span><span class="v">${s.rr!=null?s.rr.toFixed(2):"—"}</span></div>
+      </div>
+      ${lad}${why}${kill}
+      ${s.picked_why?`<div class="note" style="opacity:.9"><b>ليش هاد:</b> ${esc(s.picked_why)}</div>`:""}
+      ${s.grade_why?`<div class="note" style="opacity:.85">${esc(s.grade_why)}</div>`:""}
+    </div>`;
+}
+
+/* ---------- 1. best trade ---------- */
+function renderBest(d){
+  const el = document.getElementById("b-best");
+  const b = d.best_trade;
+  if (!b){
+    el.innerHTML = `<h2><span class="ico">🎯</span> أفضل صفقة الآن</h2>
+      <div class="empty">ما في صفقة محقّقة الشروط هلّق — والمكتب ما بيفبرك وحدة.
+      ${d.plan ? "" : "السوق إما مسكّر أو بلا اتجاه واضح."}</div>`;
+    return;
+  }
+  el.innerHTML = `<h2><span class="ico">🎯</span> أفضل صفقة الآن</h2>` +
+    tradeCard(b, {title: b.name});
+}
+
+/* ---------- 2. triple zones ---------- */
+function renderZones(d){
+  const el = document.getElementById("b-zones");
+  const t = d.triple_zones || {buy:[],sell:[]};
+  const row = (z, side) => `
+    <div class="zone ${side}">
+      <span class="p">${F(z.price)}</span>
+      <span class="f">
+        <span class="chips">${z.frames.map(f=>`<span class="chip ${z.frame_count>=3?'x3':''}">${T[f]||f}</span>`).join("")}</span>
+        <br>${z.frame_count} فريم · ${z.touches} لمسة
+      </span>
+    </div>`;
+  const buy = (t.buy||[]).map(z=>row(z,"buy")).join("") ||
+    `<div class="empty">ما في منطقة شراء متفق عليها ٣ فريمات تحت السعر.</div>`;
+  const sell = (t.sell||[]).map(z=>row(z,"sell")).join("") ||
+    `<div class="empty">ما في منطقة بيع متفق عليها ٣ فريمات فوق السعر.</div>`;
+  el.innerHTML = `<h2><span class="ico">🧱</span> أقوى مناطق الشراء والبيع — M15 + H4 + 1D</h2>
+    <div class="sub" style="margin-bottom:8px">المنطقة يلي سجّلت قمة أو قاع على أكتر من فريم = مكان السوق انعطف منّو أكتر من مرة. الأقوى أولاً.</div>
+    <div style="font-size:11.5px;color:var(--mut);margin:6px 0 2px">🟢 شراء (تحت السعر)</div>${buy}
+    <div style="font-size:11.5px;color:var(--mut);margin:12px 0 2px">🔴 بيع (فوق السعر)</div>${sell}`;
+}
+
+/* ---------- 3. verify ---------- */
+async function verify(){
+  const btn = document.getElementById("vbtn");
+  const out = document.getElementById("vout");
+  const side = (DATA && DATA.best_trade && DATA.best_trade.side) || "long";
+  btn.disabled = true; btn.textContent = "عم أفحص…";
+  out.innerHTML = `<div class="empty"><span class="spin"></span>عم أعيد فحص كل بوابة…</div>`;
+  try {
+    const r = await fetch("/verify?side=" + encodeURIComponent(side), {cache:"no-store"});
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const v = await r.json();
+    const cls = v.verdict === "نعم" ? "ok" : v.verdict === "حذر" ? "mid" : "no";
+    const icon = v.verdict === "نعم" ? "✅" : v.verdict === "حذر" ? "⚠️" : "🚫";
+    out.innerHTML = `
+      <div class="verdict ${cls}">${icon} ${esc(v.verdict)} — ${side==='long'?'شراء':'بيع'}</div>
+      <div class="checks">${(v.checks||[]).map(c=>`
+        <div class="chk">
+          <span class="m">${c.ok?"✅":"❌"}</span>
+          <span class="t"><b>${esc(c.name)}</b><span class="d">${esc(c.detail)}</span></span>
+        </div>`).join("")}</div>
+      ${v.strength?strengthBlock(v.strength):""}
+      ${v.verdict!=="نعم"?`<div class="warn">التوصية ما مرقت كل البوابات. المحرّك بيرفض الدخول هون — والرفض جزء من الشغل، مو عطل.</div>`:""}`;
+  } catch(e) {
+    out.innerHTML = `<div class="warn">ما قدرت أفحص هلّق (${esc(e.message)}). جرّب مرة تانية.</div>`;
+  } finally {
+    btn.disabled = false; btn.textContent = "تحقّق من التوصية الآن";
+  }
+}
+
+/* ---------- 4. signals ---------- */
+function renderSignals(d){
+  const el = document.getElementById("siglist");
+  const a = d.analysis || {};
+  // Every priced setup the desk stands behind: the named scenarios first, then
+  // the playbook rows. Deduplicated by entry+side so one idea is not printed
+  // twice with two different scores.
+  const seen = new Set();
+  const all = [];
+  const push = s => {
+    if (!s || s.entry == null || !s.strength) return;
+    const k = (s.side||s.direction) + "@" + Math.round(s.entry*100);
+    if (seen.has(k)) return;
+    seen.add(k); all.push(s);
+  };
+  (a.scenarios||[]).forEach(push);
+  (a.sell||[]).forEach(push);
+  (a.buy||[]).forEach(push);
+  if (!all.length){
+    el.innerHTML = `<div class="empty">ما في إشارة محقّقة الشروط هلّق. المكتب ما بيبعت إشارة ناقصة —
+      استنى لما تتجمع الشروط.</div>`;
+    return;
+  }
+  all.sort((x,y)=>y.strength.score - x.strength.score);
+  el.innerHTML = all.map(s =>
+    tradeCard(s, {title: s.name || s.kind || ""})).join("");
+}
+
+/* ---------- 5. advisor ---------- */
+async function ask(q){
+  const inp = document.getElementById("q");
+  const text = (q || inp.value || "").trim();
+  if (!text) return;
+  const chat = document.getElementById("chat");
+  const send = document.getElementById("send");
+  chat.insertAdjacentHTML("beforeend",
+    `<div class="msg me">${esc(text)}</div>`);
+  inp.value = "";
+  send.disabled = true;
+  const id = "m" + Date.now();
+  chat.insertAdjacentHTML("beforeend",
+    `<div class="msg ai" id="${id}"><span class="spin"></span>عم أفكر…</div>`);
+  chat.scrollTop = chat.scrollHeight;
+  try {
+    const r = await fetch("/ask", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({q: text})
+    });
+    const j = await r.json();
+    const node = document.getElementById(id);
+    if (!r.ok) {
+      node.innerHTML = esc(j.error || "ما قدرت أجاوب هلّق.");
+    } else {
+      node.textContent = j.answer || "—";
+    }
+  } catch(e) {
+    document.getElementById(id).textContent = "ما في اتصال — جرّب مرة تانية.";
+  } finally {
+    send.disabled = false;
+    chat.scrollTop = chat.scrollHeight;
+  }
+}
+
+/* ---------- 6. invest ---------- */
+let SEAT_KIND = "smart";
+function showSeat(kind){
+  SEAT_KIND = kind;
+  const b = document.getElementById("seatbox");
+  b.style.display = "block";
+  b.scrollIntoView({behavior:"smooth", block:"center"});
+}
+async function reserve(){
+  const btn = document.getElementById("s-send");
+  const out = document.getElementById("s-out");
+  const name = document.getElementById("s-name").value.trim();
+  const phone = document.getElementById("s-phone").value.trim();
+  const mail = document.getElementById("s-mail").value.trim();
+  if (!name || !phone){
+    out.innerHTML = `<div class="warn">الاسم ورقم الهاتف لازم — بلا رقم ما فينا نتواصل معك.</div>`;
+    return;
+  }
+  btn.disabled = true; btn.textContent = "عم أرسل…";
+  out.innerHTML = "";
+  try {
+    const r = await fetch("/reserve", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({kind:SEAT_KIND, name, phone, email:mail})
+    });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || "فشل");
+    out.innerHTML = `<div class="ok-msg">✅ وصلنا حجزك. رح نتواصل معك على الرقم يلي كتبتو.</div>`;
+    document.getElementById("s-name").value = "";
+    document.getElementById("s-phone").value = "";
+    document.getElementById("s-mail").value = "";
+    loadSeats();
+  } catch(e) {
+    out.innerHTML = `<div class="warn">ما انحفظ الحجز (${esc(e.message)}). جرّب مرة تانية.</div>`;
+  } finally {
+    btn.disabled = false; btn.textContent = "أرسل الحجز";
+  }
+}
+async function loadSeats(){
+  try {
+    const r = await fetch("/seats", {cache:"no-store"});
+    const j = await r.json();
+    document.getElementById("seats-smart").textContent = j.smart ?? "—";
+    document.getElementById("seats-copy").textContent = j.copy ?? "—";
+  } catch(e) { /* the numbers are a courtesy; a failure must not blank the page */ }
+}
+
+/* ---------- the price ticker ---------- */
+async function tickPrice(){
+  try {
+    const r = await fetch("/price", {cache:"no-store"});
+    if (!r.ok) return;
+    const p = await r.json();
+    if (p.live){
+      document.getElementById("px").textContent = F(p.live);
+      const st = p.state === "open" ? "🟢 السوق مفتوح" : "🔴 السوق مسكّر";
+      const dd = p.dayDiffPercent;
+      document.getElementById("sub").textContent =
+        st + (dd != null ? ` · اليوم ${dd>0?"+":""}${(Math.round(dd*10)/10)}%` : "");
+    }
+  } catch(e) { /* keep the last price; never show a fake one */ }
+}
+
+/* ---------- boot ---------- */
+async function load(){
+  try {
+    const r = await fetch("/map.json", {cache:"no-store"});
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    DATA = await r.json();
+    renderBest(DATA);
+    renderZones(DATA);
+    renderSignals(DATA);
+  } catch(e) {
+    document.getElementById("b-best").innerHTML =
+      `<h2><span class="ico">🎯</span> أفضل صفقة الآن</h2>
+       <div class="warn">ما قدرت أقرأ السوق (${esc(e.message)}). حدّث الصفحة.</div>`;
+  }
+}
+
+load();
+tickPrice();
+setInterval(tickPrice, 5000);
+setInterval(load, 300000);   // the analysis refreshes every 5 minutes
+loadSeats();
+document.getElementById("vbtn").addEventListener("click", verify);
+
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () =>
+    navigator.serviceWorker.register('/sw.js').catch(() => {}));
+}
+</script>
+</body>
+</html>

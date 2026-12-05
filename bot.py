@@ -67,6 +67,12 @@ BACKUP_CHAT = os.environ.get("DESK_BACKUP_CHAT", "")
 OWNER_ONLY = os.environ.get("DESK_OWNER_ONLY", "1").strip().lower() not in \
     ("0", "false", "no", "off", "")
 PIN_PATH = DATA / "pin.json"
+# The investment waiting list. A seat reservation is a name, a phone and which
+# product -- NOT a payment, and not a customer record beyond what is needed to
+# call the person back. Kept on disk like every other small state, and carried
+# in the pinned backup so a Render restart cannot lose a reservation.
+SEATS_PATH = DATA / "seats.json"
+SEAT_CAP = int(os.environ.get("DESK_SEAT_CAP", "50") or "50")
 # The owner's last daily-log date. Persisted so a restart cannot resend a day.
 DAILY_PATH = DATA / "daily.json"
 
@@ -2220,6 +2226,217 @@ def _liquidity(live: float) -> tuple[list[float], list[float]]:
 
 
 # ========================================================================
+# signal strength out of 100 -- every point earned by something measured
+# ========================================================================
+# The owner asked for a strength number out of 100. A number nobody can audit
+# is a decoration, so this one is a SUM of six parts, each of them a figure the
+# desk already read for the same setup: the frame tally, the level's touch
+# count, ADX, the R:R, whether the entry is late, and the quality gate. Every
+# part is returned alongside the total, so a card can print "72 = 28 فريمات +
+# 20 مستوى + 15 ترند + 9 مكافأة" instead of a bare score the owner must trust.
+#
+# The weights are a judgement, not a measurement, and saying so matters: what
+# the number MEANS is that these six things are true of the setup, in the
+# proportions below. It is not a win probability and no card may call it one.
+STRENGTH_PARTS = (
+    ("frames", "الفريمات معك", 30),
+    ("level", "المستوى مُثبت", 20),
+    ("trend", "قوة الترند (ADX)", 15),
+    ("reward", "المكافأة مقابل الخطر", 15),
+    ("timing", "الدخول مو متأخر", 10),
+    ("gate", "بوابة الجودة", 10),
+)
+
+
+def _strength_parts(s: dict, m: dict, adx_v: float | None) -> list[dict]:
+    """Each part of the score, earned or lost, with the figure behind it.
+
+    Deliberately reads only fields already on `s`/`m`: the score must describe
+    the setup the card is showing, not a second opinion about the same tape.
+    """
+    trends = m.get("trends") or {}
+    long_side = (s.get("direction") or s.get("side")) == "long"
+    agree = sum(1 for tf in FRAMES if trends.get(tf) == (1 if long_side else -1))
+    total_frames = len(FRAMES)
+    out: list[dict] = []
+
+    # 1. Frame agreement -- the tape leaning with the trade, linearly.
+    w = 30
+    out.append({"key": "frames", "label": "الفريمات معك", "got":
+                round(w * agree / total_frames),
+                "max": w, "val": f"{agree}/{total_frames}"})
+
+    # 2. Level proof -- touches on the basis level. A pivot seen once is a
+    #    spike; the count is what makes it a wall, so it is the full 20 at 10+
+    #    touches and scales below that. No basis (a market entry) earns nothing:
+    #    the trade is not betting on a level, so it cannot claim one.
+    w = 20
+    touches = s.get("touches")
+    if s.get("basis") is None or not isinstance(touches, int):
+        got, val = 0, "بلا مستوى"
+    else:
+        got = round(w * min(1.0, touches / 10.0))
+        val = f"{touches} لمسة"
+    out.append({"key": "level", "label": "المستوى مُثبت", "got": got,
+                "max": w, "val": val})
+
+    # 3. Trend strength -- ADX 25 is the usual "a trend exists" line, 40 the
+    #    point where it is strong enough to be worth riding. Below 20 there is
+    #    no trend to speak of and the part is zero.
+    w = 15
+    if isinstance(adx_v, (int, float)):
+        frac = max(0.0, min(1.0, (adx_v - 20) / 20.0))
+        got, val = round(w * frac), f"ADX {adx_v:.0f}"
+    else:
+        got, val = 0, "—"
+    out.append({"key": "trend", "label": "قوة الترند (ADX)", "got": got,
+                "max": w, "val": val})
+
+    # 4. Reward vs risk -- a 3R setup earns the lot. Below MIN_RR the desk
+    #    would not state the trade at all, so this part is never the reason a
+    #    bad setup scores well.
+    w = 15
+    rr = s.get("rr")
+    if isinstance(rr, (int, float)) and rr > 0:
+        got, val = round(w * min(1.0, rr / 3.0)), f"R:R {rr:.2f}"
+    else:
+        got, val = 0, "—"
+    out.append({"key": "reward", "label": "المكافأة مقابل الخطر", "got": got,
+                "max": w, "val": val})
+
+    # 5. Timing -- the no-chase rule, applied to the score the same way it is
+    #    applied to the trade. Selling into deep oversold (or buying into deep
+    #    overbought) on the filter frame is the exact entry the owner's own eye
+    #    refused, so it forfeits this part outright; a neutral RSI keeps it.
+    w = 10
+    r15 = s.get("r15")
+    if isinstance(r15, (int, float)):
+        late = (long_side and r15 >= 70) or (not long_side and r15 <= 30)
+        got = 0 if late else w
+        val = f"RSI 15د {r15:.0f}" + (" — متأخر" if late else "")
+    else:
+        got, val = 0, "—"
+    out.append({"key": "timing", "label": "الدخول مو متأخر", "got": got,
+                "max": w, "val": val})
+
+    # 6. Quality gate -- the four readings the desk already refuses a trade on.
+    #    A failed gate costs the part; a missing gate fails OPEN, the same way
+    #    it does for the trade, so a data blip never silently marks a setup bad.
+    w = 10
+    gates = s.get("gates")
+    if gates:
+        ok = sum(1 for g in gates if g.get("ok"))
+        got = round(w * ok / len(gates))
+        val = f"{ok}/{len(gates)}"
+    else:
+        got, val = w, "—"
+    out.append({"key": "gate", "label": "بوابة الجودة", "got": got,
+                "max": w, "val": val})
+
+    return out
+
+
+def signal_strength(s: dict, m: dict, adx_v: float | None) -> dict:
+    """The strength of one setup, out of 100, with its parts.
+
+    Returns {"score": int, "grade": "قوية"/"متوسطة"/"ضعيفة", "parts": [...]}.
+    The score is the sum of the parts -- never a separate formula, so the card
+    that shows 72 and the four lines under it always add up to 72.
+    """
+    parts = _strength_parts(s, m, adx_v)
+    score = max(0, min(100, sum(p["got"] for p in parts)))
+    if score >= 75:
+        grade = "قوية"
+    elif score >= 50:
+        grade = "متوسطة"
+    else:
+        grade = "ضعيفة"
+    return {"score": score, "grade": grade, "parts": parts}
+
+
+# ========================================================================
+# the three-frame confluence: the strongest place to buy and to sell
+# ========================================================================
+# The owner asked for "أقوى منطقتي شراء وبيع" across M15 + H4 + 1D. A level on
+# ONE frame is that frame's opinion; a price where all three frames left a
+# pivot is a place the market has turned from on three different clocks, and
+# that is what "strongest" has to mean here. So the zones are built by
+# CONFLUENCE: every frame contributes its pivots, the pivots are clustered by
+# price, and a cluster's score is the number of DISTINCT FRAMES that touched
+# it -- not the number of pivots, which would let one noisy frame outvote two.
+TRIPLE_FRAMES = ("15m", "4h", "1d")
+
+
+def triple_zones(live: float) -> dict:
+    """The strongest buy zone below and sell zone above, from 15m + 4h + 1d.
+
+    Each side returns the single best cluster plus the runners-up, every one
+    carrying which frames agree and how many touches it has, so a card can say
+    WHY it is the strongest rather than naming a price on faith.
+
+    A cluster needs at least TWO distinct frames to be called a zone: one frame
+    alone is that frame's pivot, and labelling it "strongest across three
+    frames" would be a lie the chart itself contradicts.
+    """
+    if live <= 0:
+        return {"buy": [], "sell": [], "frames": list(TRIPLE_FRAMES)}
+
+    # Each frame's pivots, and the tolerance that frame considers noise. The
+    # tolerance is a quarter of the frame's own ATR: a 1d pivot a dollar wide is
+    # a real level, while a 15m one a dollar wide is the middle of the noise.
+    per_frame: list[tuple[str, list[float], float]] = []
+    for tf in TRIPLE_FRAMES:
+        try:
+            b = bars(tf, 300)
+        except Exception as exc:  # noqa: BLE001 - one dead frame must not blank the page
+            print(f"triple_zones: {tf} frame unavailable "
+                  f"({type(exc).__name__})", flush=True)
+            continue
+        if not b:
+            continue
+        highs, lows = pivots(b, 3, 3)
+        tol = max(1.0, (atr(b) or 1.0) * 0.25)
+        per_frame.append((tf, sorted(highs + lows), tol))
+    if not per_frame:
+        return {"buy": [], "sell": [], "frames": list(TRIPLE_FRAMES)}
+
+    # Cluster every pivot from every frame by price. The tolerance is the
+    # WIDEST the contributing frames allow, so a level the 1d calls one place is
+    # not split in two by the 15m's narrower idea of noise.
+    widest = max(t for _tf, _p, t in per_frame)
+    tagged: list[tuple[float, str]] = []
+    for tf, pts, _tol in per_frame:
+        tagged.extend((p, tf) for p in pts)
+    tagged.sort(key=lambda x: x[0])
+
+    clusters: list[list[tuple[float, str]]] = []
+    for p, tf in tagged:
+        if clusters and p - clusters[-1][-1][0] <= widest:
+            clusters[-1].append((p, tf))
+        else:
+            clusters.append([(p, tf)])
+
+    zones: list[dict] = []
+    for cl in clusters:
+        frames = sorted({tf for _p, tf in cl},
+                        key=lambda t: TRIPLE_FRAMES.index(t))
+        if len(frames) < 2:              # one frame is a pivot, not a zone
+            continue
+        centre = round(sum(p for p, _tf in cl) / len(cl), 2)
+        zones.append({"price": centre, "frames": frames,
+                      "frame_count": len(frames), "touches": len(cl)})
+
+    def rank(z: dict) -> tuple:
+        # More frames first, then more touches, then nearer to the price: the
+        # nearest of two equally-proven zones is the one the trade can reach.
+        return (-z["frame_count"], -z["touches"], abs(z["price"] - live))
+
+    buy = sorted([z for z in zones if z["price"] < live], key=rank)
+    sell = sorted([z for z in zones if z["price"] > live], key=rank)
+    return {"buy": buy[:3], "sell": sell[:3], "frames": list(TRIPLE_FRAMES)}
+
+
+# ========================================================================
 # the sticky level pool -- a named level is never taken down
 # ========================================================================
 # The owner's rule: once the map has named a support, a resistance, a zone or a
@@ -3301,6 +3518,10 @@ def map_analysis(m: dict, live: float, res: list[float], sup: list[float],
             s["ladder"] = lad
         s.update(_trade_brief(s, m, live, res, sup, adx_v, struct_read,
                               gate_by_side.get(direction)))
+        # The strength is computed from the FINAL dict -- after the brief, so it
+        # scores the touches/gates/R:R the card will actually print, not the
+        # inputs they were derived from.
+        s["strength"] = signal_strength(s, m, adx_v)
         scen.append({"side": direction, "name": name, "tag": tag,
                      "trigger": entry, "targets": targets, **s})
 
@@ -3342,6 +3563,10 @@ def map_analysis(m: dict, live: float, res: list[float], sup: list[float],
         out["basis_kind"] = bkind
         out.update(_trade_brief(out, m, live, res, sup, adx_v, struct_read,
                                 gate_by_side.get(direction)))
+        # Same reason as scen_add: the playbook rows are the SAME setups the
+        # Signals tab lists, so a row with no strength would be the one card on
+        # the page without a score.
+        out["strength"] = signal_strength(out, m, adx_v)
         return out
 
     if res:
@@ -3528,6 +3753,250 @@ def price_tick() -> dict:
             "ts": datetime.now(UTC).isoformat()}
 
 
+# ========================================================================
+# the investment waiting list -- a reservation, never a payment
+# ========================================================================
+# The owner asked for an investment tab with two products and a way to reserve
+# a seat. What it must NOT do is hold money or pretend to: there is no payment
+# path here, no card field, and the page says so twice. A reservation is a name
+# and a phone number, which is the least needed to call the person back.
+#
+# Storage follows the desk's existing shape: a small JSON file on disk, carried
+# in the pinned Telegram backup, so a free Render restart cannot lose a seat.
+_SEATS_LOCK = threading.Lock()
+
+
+def load_seats() -> dict:
+    """{"smart": [...], "copy": [...]} -- every reservation, oldest first."""
+    try:
+        blob = json.loads(SEATS_PATH.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        return {"smart": [], "copy": []}
+    if not isinstance(blob, dict):
+        return {"smart": [], "copy": []}
+    out: dict[str, list] = {"smart": [], "copy": []}
+    for k in out:
+        v = blob.get(k)
+        if isinstance(v, list):
+            out[k] = [r for r in v if isinstance(r, dict)]
+    return out
+
+
+def save_seats(seats: dict) -> None:
+    tmp = SEATS_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(seats, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(SEATS_PATH)
+
+
+def seat_counts() -> dict:
+    """The free seats left per product, as the page prints them."""
+    s = load_seats()
+    return {"smart": max(0, SEAT_CAP - len(s["smart"])),
+            "copy": max(0, SEAT_CAP - len(s["copy"]))}
+
+
+def reserve_seat(kind: str, name: str, phone: str, email: str = "") -> dict:
+    """Take one reservation. Returns {"ok", "left"} or {"ok": False, "error"}.
+
+    Validation is deliberately strict on the phone and lenient on everything
+    else: a reservation with no reachable number is a lost customer, while an
+    odd-looking name is just a name.
+    """
+    kind = (kind or "").strip().lower()
+    if kind not in ("smart", "copy"):
+        return {"ok": False, "error": "نوع المنتج غير معروف."}
+    name = " ".join((name or "").split())[:80]
+    phone = "".join((phone or "").split())[:24]
+    email = (email or "").strip()[:120]
+    if len(name) < 2:
+        return {"ok": False, "error": "الاسم قصير — اكتب اسمك."}
+    digits = sum(1 for c in phone if c.isdigit())
+    if digits < 7:
+        return {"ok": False, "error": "رقم الهاتف ناقص — بدنا رقم نوصل فيه."}
+    with _SEATS_LOCK:
+        seats = load_seats()
+        if len(seats[kind]) >= SEAT_CAP:
+            return {"ok": False, "error": "المقاعد امتلأت — سجّلنا اهتمامك، بس ما في مقعد هلّق."}
+        # A repeat reservation on the same number is the same person, not a new
+        # seat: update the name and keep ONE row, or the count would inflate.
+        existing = [r for r in seats[kind] if r.get("phone") == phone]
+        if existing:
+            existing[0]["name"] = name
+            if email:
+                existing[0]["email"] = email
+        else:
+            seats[kind].append({"name": name, "phone": phone, "email": email,
+                                "at": datetime.now(UTC).isoformat(timespec="seconds")})
+        save_seats(seats)
+        left = max(0, SEAT_CAP - len(seats[kind]))
+    return {"ok": True, "left": left}
+
+
+# ========================================================================
+# the advisor -- the engine's own numbers, explained
+# ========================================================================
+# The owner asked for a "المستشار" tab: a place to ask about gold and get an
+# answer. The one rule that makes it worth having is that it may not invent a
+# number. So the model is handed a FACTS block built from the same payload the
+# cards read, and told that anything outside it is unknown. A model asked about
+# gold with no facts will happily make up a price; a model told the price and
+# told to stay inside it can still be wrong about interpretation, which is why
+# the answer is labelled as an explanation of the desk's read, not a new one.
+ADVISOR_MODEL = os.environ.get("DESK_ADVISOR_MODEL", "openai/gpt-oss-120b")
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+ADVISOR_MAX_Q = 600          # a question, not an essay
+ADVISOR_WINDOW_S = 3600
+ADVISOR_MAX_CALLS = 40       # per window, per process -- the free tier's budget
+_ADVISOR_CALLS: list[float] = []
+_ADVISOR_LOCK = threading.Lock()
+
+
+def _advisor_budget() -> bool:
+    """True if one more call fits in this hour's window."""
+    now = time.time()
+    with _ADVISOR_LOCK:
+        _ADVISOR_CALLS[:] = [t for t in _ADVISOR_CALLS
+                             if now - t < ADVISOR_WINDOW_S]
+        return len(_ADVISOR_CALLS) < ADVISOR_MAX_CALLS
+
+
+def _advisor_spend() -> None:
+    with _ADVISOR_LOCK:
+        _ADVISOR_CALLS.append(time.time())
+
+
+def advisor_facts(payload: dict) -> str:
+    """The numbers the advisor is allowed to use, as plain lines.
+
+    Built from the payload the page already received, so the advisor and the
+    cards describe ONE tape. Written in Arabic because it is pasted into an
+    Arabic answer -- a mixed-language fact sheet invites a mixed-language reply.
+    """
+    d = payload or {}
+    lines: list[str] = []
+    live = d.get("live")
+    if live:
+        lines.append(f"السعر الحالي: {num(live)}")
+    if d.get("state"):
+        lines.append("السوق: " + ("مفتوح" if d["state"] == "open" else "مسكّر"))
+    tr = d.get("trends") or {}
+    up = sum(1 for v in tr.values() if v == 1)
+    dn = sum(1 for v in tr.values() if v == -1)
+    lines.append(f"الفريمات: {up} صعود · {dn} هبوط من {len(tr) or 6}")
+    for tf in ("1d", "4h", "1h", "15m"):
+        t = tr.get(tf)
+        r = (d.get("rsis") or {}).get(tf)
+        if t is None and r is None:
+            continue
+        word = "صاعد" if t == 1 else "هابط" if t == -1 else "عرضي"
+        lines.append(f"فريم {tf}: {word}" + (f" · RSI {r:.0f}" if isinstance(r, (int, float)) else ""))
+    if isinstance(d.get("adx"), (int, float)):
+        lines.append(f"ADX 15د: {d['adx']:.0f}")
+    p = d.get("plan")
+    if p:
+        lines.append(f"توصية المكتب: {'شراء' if p['direction'] == 'long' else 'بيع'} "
+                     f"دخول {num(p['entry'])} · وقف {num(p['stop'])} · "
+                     f"هدف {num(p['target'])} · R:R {p.get('rr', 0):.2f}")
+    else:
+        lines.append("توصية المكتب: بلا صفقة الآن — المحرّك رافض الدخول.")
+        # The refusal has a stated cause in the engine; handing it over is what
+        # stops the advisor inventing one (it once blamed "liquidity", a number
+        # this desk does not measure).
+        why_no = d.get("no_trade_why")
+        if why_no:
+            lines.append("سبب الرفض (حرفياً من المحرّك): " + str(why_no))
+    tri = d.get("triple_zones") or {}
+    if tri.get("buy"):
+        z = tri["buy"][0]
+        lines.append(f"أقوى منطقة شراء: {num(z['price'])} "
+                     f"({z['frame_count']} فريم · {z['touches']} لمسة)")
+    if tri.get("sell"):
+        z = tri["sell"][0]
+        lines.append(f"أقوى منطقة بيع: {num(z['price'])} "
+                     f"({z['frame_count']} فريم · {z['touches']} لمسة)")
+    b = d.get("best_trade")
+    if b and b.get("strength"):
+        lines.append(f"أفضل صفقة: {'شراء' if b['side']=='long' else 'بيع'} "
+                     f"بقوة {b['strength']['score']}/100")
+    res = d.get("res") or []
+    sup = d.get("sup") or []
+    if res:
+        lines.append("مقاومات: " + " · ".join(num(x) for x in res[:3]))
+    if sup:
+        lines.append("دعوم: " + " · ".join(num(x) for x in sup[:3]))
+    return "\n".join(lines)
+
+
+ADVISOR_SYSTEM = (
+    "أنت مستشار منصة AYZR للذهب (XAUUSD). تجاوب بالعربي السوري العامي، "
+    "بجمل قصيرة وواضحة، بلا فصحى متكلّفة.\n"
+    "قواعد صارمة:\n"
+    "١. كل رقم تذكره لازم يكون موجود حرفياً ببلوك «أرقام السوق» تحت. ممنوع "
+    "تخترع سعر أو مستوى أو مؤشر من عندك. إذا الرقم مو موجود، قول «ما عندي هالرقم».\n"
+    "٢. ما تعطي وعد ربح ولا نسبة نجاح. القوة من ١٠٠ هي مجموع قياسات، مو احتمال.\n"
+    "٣. إذا المكتب بلا صفقة، قول هيك بصراحة واشرح ليش — الرفض جزء من الشغل.\n"
+    "٤. ذكّر بالوقف إذا حكيت عن دخول. بلا وقف ما في صفقة.\n"
+    "٥. جوابك ٣-٦ جمل. بلا مقدمات ولا حشو.\n"
+    "٦. ممنوع تعيد الأرقام بقائمة أو جدول بآخر الجواب — الأرقام بتظهر عالشاشة "
+    "أصلاً. احكي عن معناها بس.\n"
+    "٧. سبب الرفض لازم يكون من الأرقام المكتوبة قدامك حرفياً. ممنوع تخترع سبب "
+    "ما في بالورقة (سيولة، أخبار، حجم تداول، توقيت جلسة) — إذا السبب مو مكتوب، "
+    "قول «المحرّك رافض» وبلا تفسير من عندك.\n"
+    "٨. ADX بيقيس قوة الاتجاه، مو التقلب. ATR هو التقلب. لا تخلط بينهم."
+)
+
+
+def advisor_ask(question: str, payload: dict) -> dict:
+    """One question, one answer, grounded in the payload's own numbers.
+
+    Returns {"ok": True, "answer": str} or {"ok": False, "error": str}. Every
+    failure is named in Arabic and never leaks a key, a URL or a model name.
+    """
+    q = (question or "").strip()
+    if not q:
+        return {"ok": False, "error": "اكتب سؤالك أول."}
+    if len(q) > ADVISOR_MAX_Q:
+        return {"ok": False, "error": "السؤال طويل كتير — اختصرو."}
+    key = os.environ.get("GROQ_API_KEY", "").strip()
+    if not key:
+        return {"ok": False, "error": "المستشار مو موصول هلّق."}
+    if not _advisor_budget():
+        return {"ok": False,
+                "error": "المستشار مشغول كتير هالساعة — جرّب بعد شوي."}
+    facts = advisor_facts(payload)
+    body = json.dumps({
+        "model": ADVISOR_MODEL,
+        "messages": [
+            {"role": "system", "content": ADVISOR_SYSTEM},
+            {"role": "system", "content": "أرقام السوق الحالية:\n" + facts},
+            {"role": "user", "content": q},
+        ],
+        "max_tokens": 400,
+        "temperature": 0.4,
+    }).encode()
+    _advisor_spend()
+    req = urllib.request.Request(
+        GROQ_URL, data=body,
+        headers={"Authorization": f"Bearer {key}",
+                 "Content-Type": "application/json",
+                 # Cloudflare in front of the API answers a bare urllib request
+                 # with 403/1010 before the key is ever read, so the client must
+                 # look like a client. Without this every ask failed while curl
+                 # succeeded -- the same key, the same body.
+                 "User-Agent": UA})
+    try:
+        with urllib.request.urlopen(req, timeout=45) as r:
+            got = json.loads(r.read().decode())
+        ans = ((got.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        ans = ans.strip()
+        if not ans:
+            return {"ok": False, "error": "المستشار ما ردّ — جرّب صيغة تانية."}
+        return {"ok": True, "answer": ans}
+    except Exception as exc:  # noqa: BLE001 - never leak the internals to the page
+        print(f"advisor failed: {type(exc).__name__}", flush=True)
+        return {"ok": False, "error": "المستشار ما قدر يجاوب هلّق — جرّب بعد شوي."}
+
+
 def map_payload() -> dict:
     """Every number the live map page needs, in ONE read.
 
@@ -3554,9 +4023,15 @@ def map_payload() -> dict:
                "liq_above": [], "liq_below": []})
 
     # The live plan (the same dict the action card shows), if one exists now.
+    # Read through plan_check so the REFUSAL's own reason travels with the
+    # payload: the advisor may explain a "no trade", never invent one.
     p = None
+    no_trade_why = None
     with suppress(Exception):
-        p = plan(m)
+        pc = plan_check(m)
+        p = pc["plan"]
+        if p is None:
+            no_trade_why = pc.get("detail") or None
 
     # Scenario trades, priced by _sized() exactly as card_scenarios does. A
     # trigger too far to reach is emitted UNPRICED (reachable=False, no stop or
@@ -3685,6 +4160,79 @@ def map_payload() -> dict:
                   "conf": pl.get("conf") or "", "size": pl.get("size") or ""}
                  for i, pl in enumerate(PLANS, 1)]
 
+    # The strongest place to buy and to sell, from 15m + 4h + 1d. Built once
+    # here so the home card and the map's own level list cannot name two
+    # different "strongest" zones on one tape.
+    tri: dict = {"buy": [], "sell": [], "frames": list(TRIPLE_FRAMES)}
+    with suppress(Exception):
+        tri = triple_zones(live)
+
+    # The BEST trade on the board: the highest strength among EVERY priced
+    # setup the desk stands behind -- the named scenarios AND the playbook rows.
+    # Reading only the scenarios picked a 66/100 sell over an 81/100 buy sitting
+    # in the same payload, which is the one thing a "best trade" box must never
+    # do. It is chosen, never invented: if nothing is priced there is no best
+    # trade, and the card says so instead of promoting a level to one.
+    best: dict | None = None
+    with suppress(Exception):
+        pool: list[dict] = []
+        seen_keys: set = set()
+        for src in (((analysis or {}).get("scenarios") or []),
+                    ((analysis or {}).get("sell") or []),
+                    ((analysis or {}).get("buy") or [])):
+            for s in src:
+                if s.get("entry") is None or not s.get("strength"):
+                    continue
+                key = ((s.get("side") or s.get("direction")),
+                       round(float(s["entry"]) * 100))
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                pool.append(s)
+        if pool:
+            # Order of preference, and each step is a promise the box makes:
+            #   1. takeable NOW (`waiting` false) -- a setup 149 points away is a
+            #      resting order, and calling it "the best trade now" would be a
+            #      green light on something he cannot enter this minute;
+            #   2. reachable today;
+            #   3. the highest strength.
+            top = max(pool, key=lambda s: (
+                s.get("waiting") is False,
+                s.get("reachable") is not False,
+                s["strength"]["score"]))
+            best = {k: top.get(k) for k in
+                    ("side", "name", "tag", "entry", "stop", "target", "rr",
+                     "risk_usd", "gain_usd", "grade", "grade_why", "strength",
+                     "ladder", "why", "conditions", "invalidates", "touches",
+                     "stop_from_level", "basis", "basis_kind", "reachable",
+                     "r15", "gates", "dist_pts", "dist_atr", "waiting")}
+            # Why THIS one and not the higher-scoring one, said out loud. A card
+            # headed "best trade" that shows 63 while a 81 sits one tab away
+            # looks like a bug unless the reason travels with it -- and the
+            # reason is a fact about the tape, so the engine states it.
+            stronger = [s for s in pool
+                        if s["strength"]["score"] > top["strength"]["score"]
+                        and s.get("waiting") is not False]
+            best["picked_why"] = None
+            notes: list[str] = []
+            if stronger:
+                hi = max(stronger, key=lambda s: s["strength"]["score"])
+                far = hi.get("dist_pts")
+                notes.append(
+                    f"في إعداد أقوى منه ({hi['strength']['score']}/100) بس "
+                    + (f"بعيد {far:.0f} نقطة — طلب معلّق ما بينتاخد هلّق."
+                       if isinstance(far, (int, float)) and far >= 1
+                       else "ما بيتنفّذ بالسعر الحالي."))
+            # A closed market is not a "now": saying so is the difference
+            # between a plan for Monday and a green light at the weekend. Both
+            # notes are kept -- the market state does not explain away a
+            # stronger setup, and vice versa.
+            if (m.get("q") or {}).get("marketState") not in (None, "open"):
+                notes.append("السوق مسكّر هلّق — هاد الإعداد للسوق لما يفتح، "
+                             "مو أمر تنفيذ.")
+            if notes:
+                best["picked_why"] = " ".join(notes)
+
     return {
         "symbol": SYMBOL,
         "live": live,
@@ -3708,9 +4256,15 @@ def map_payload() -> dict:
                       "below": sticky["liq_below"][:3]},
         "plan": p,
         "plan_side": side,
+        "no_trade_why": no_trade_why,
         "late_note": note,
         "scenarios": scen,
         "analysis": analysis,
+        # The home page's four boxes read these three keys. They are built from
+        # the same reads above, so a box cannot contradict the section it
+        # summarises.
+        "triple_zones": tri,
+        "best_trade": best,
         "insights": insights,
         "adx": adx_v,
         "news": news,
@@ -5235,6 +5789,132 @@ def plan(m: dict | None = None) -> dict | None:
     passes (see plan_check); otherwise this returns None.
     """
     return plan_check(m)["plan"]
+
+
+def verify_setup(direction: str, entry: float | None = None,
+                 m: dict | None = None) -> dict:
+    """Re-check ONE recommendation against the same gates, before money moves.
+
+    The owner asked for a "التحقق من التوصية" box: a place to press before
+    entering a trade and be told, in the desk's own words, whether the setup is
+    still true. The honest answer is not a second opinion -- it is the SAME
+    gates plan_check() applies, run again on the tape as it is NOW, so a setup
+    that has since broken is refused by the same rule that would have refused it
+    at the start.
+
+    `direction` is "long"/"short"; `entry` is the price the owner is about to
+    take (defaults to the live print). Returns:
+
+      {"ok": bool, "verdict": "نعم"/"لا"/"حذر", "checks": [{name, ok, detail}],
+       "strength": {...} | None, "reason": <code>}
+
+    Every check is named and reported either way -- a green light with no
+    visible checks is the tip this desk exists to replace.
+    """
+    m = m or read_market()
+    q, live, trends = m["q"], m["live"], m["trends"]
+    side = "long" if direction == "long" else "short"
+    long_side = side == "long"
+    at = float(entry) if entry else live
+    checks: list[dict] = []
+
+    def add(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+
+    # 1. The market must be open. Everything below is meaningless on a dead
+    #    price, so this check failing ends the verification, not just its row.
+    if not market_open(q) or live <= 0:
+        # The row is NAMED for what it found, not for what it hoped to find: a
+        # check labelled "market open" with a red cross and "market closed" in
+        # the detail reads as a contradiction at a glance.
+        add("السوق مسكّر", False, "ما في سعر حقيقي نتحقق منه — التوصية "
+                                  "معلّقة لحد ما يفتح السوق.")
+        return {"ok": False, "verdict": "لا", "checks": checks,
+                "strength": None, "reason": "closed"}
+    add("السوق مفتوح", True, f"السعر الحالي {num(live)}")
+
+    # 2. The frames -- the FIRST word in the grade, so the first check here.
+    agree = sum(1 for tf in FRAMES if trends.get(tf) == (1 if long_side else -1))
+    against = sum(1 for tf in FRAMES if trends.get(tf) == (-1 if long_side else 1))
+    add("الفريمات معك", agree >= CONFIRM_FRAMES,
+        f"{agree}/{len(FRAMES)} مع {('الصعود' if long_side else 'الهبوط')}"
+        + (f" · {against} ضدّك" if against else ""))
+
+    # 3. The 15m candle filter -- the exact rule that keeps the desk out of a
+    #    falling tape while it is long.
+    b15: list[dict] = []
+    try:
+        b15 = closed(bars("15m", 300), "15m")
+    except Exception:  # noqa: BLE001 - a dead frame must not fake a pass
+        b15 = []
+    if b15:
+        bounce = (BOUNCE_ENTRY and False)   # a re-check has no setup kind
+        ok = (not TREND_FILTER_ON) or bounce or frame_agrees(side, live, b15)
+        add("شمعة 15د معك", ok,
+            "الشمعة تؤكد الاتجاه" if ok else
+            "الشمعة 15د ضد الصفقة — ما تدخل ضد الشمعة")
+    else:
+        add("شمعة 15د معك", False, "ما قدرت أقرأ فريم 15د — ما بقدر أأكد")
+
+    # 4. The quality gate, the same four readings plan_check refuses on.
+    if b15:
+        fs = filter_status(side, b15)
+        add("بوابة الجودة", fs["ok"], _filter_line(fs))
+    else:
+        add("بوابة الجودة", False, "بلا فريم — البوابة ما بتنقرأ")
+
+    # 5. The no-chase rule: never sell deep oversold / buy deep overbought.
+    if b15:
+        cs = nochase_status(side, b15)
+        add("الدخول مو متأخر", cs["ok"],
+            f"RSI({cs['tf']}) {cs['rsi']:.0f}" +
+            ("" if cs["ok"] else
+             f" — تجاوز {cs['limit']:.0f}، السعر ركض وما بقى مجال"))
+    else:
+        add("الدخول مو متأخر", False, "بلا فريم — ما في قياس")
+
+    # 6. Distance from the live price. A recommendation priced far from where
+    #    the market is now is a resting order, not a trade to take this minute
+    #    -- saying so prevents entering at a price the setup never named.
+    atr_1h = (m.get("atrs") or {}).get("1h")
+    dist = abs(at - live)
+    far = isinstance(atr_1h, (int, float)) and atr_1h > 0 \
+        and dist > 0.25 * atr_1h
+    add("السعر قريب من الدخول", not far,
+        f"يبعد {dist:.0f} نقطة" + (" — طلب معلّق، مو دخول هلّق" if far else ""))
+
+    # The strength of the setup AS IT IS NOW, built from the same dict shape
+    # the cards use, so the verify box and the card cannot disagree.
+    res: list[float] = []
+    sup: list[float] = []
+    with suppress(Exception):
+        res, sup = _levels(live)
+    basis = None
+    if sup and long_side:
+        basis = sup[0]
+    elif res and not long_side:
+        basis = res[0]
+    probe: dict = {"direction": side, "entry": at, "basis": basis,
+                   "r15": (m.get("rsis") or {}).get("15m")}
+    with suppress(Exception):
+        probe.update(_sized(at, side, basis))
+        probe.update(_trade_brief(probe, m, live, res, sup, None, None,
+                                  filter_status(side, b15) if b15 else None))
+    strength = None
+    with suppress(Exception):
+        adx_v = adx_series(b15)[-1] if b15 else None
+        strength = signal_strength(probe, m, adx_v)
+
+    # The verdict is the WEAKEST link, not an average: a setup is only worth
+    # taking if every gate passes, exactly as plan_check() treats them. One
+    # failed check is a "لا" however good the rest looks -- averaging would let
+    # a strong score paper over a dead frame.
+    failed = [c for c in checks if not c["ok"]]
+    ok_all = not failed
+    verdict = "نعم" if ok_all else ("حذر" if len(failed) == 1 else "لا")
+    return {"ok": ok_all, "verdict": verdict, "checks": checks,
+            "strength": strength,
+            "reason": "ok" if ok_all else "failed"}
 
 
 def _plan_lines(p: dict) -> list[str]:
@@ -7566,6 +8246,11 @@ def _dump_journal() -> dict:
             "settings": panel_state(),
             "sticky": _sticky_load(),
             "watch_points": [[p, k] for p, k in WATCH_POINTS],
+            # The investment waiting list rides here for the same reason the
+            # sticky pool does: a free Render container has no disk, so a
+            # reservation that lived only in a file would vanish on restart --
+            # and a lost reservation is a customer who never hears back.
+            "seats": load_seats(),
             "plans": [dict(p) for p in PLANS]}
 
 
@@ -7693,6 +8378,14 @@ def restore_journal(tg: Telegram) -> int:
             globals()["WATCH_POINTS"] = load_watch_points()
         except (TypeError, ValueError):
             pass
+    # The waiting list, restored the same way: only when the file is absent, so
+    # a reservation taken since the last backup is never overwritten by it.
+    seats = blob.get("seats")
+    if isinstance(seats, dict) and not SEATS_PATH.exists():
+        save_seats({"smart": [r for r in (seats.get("smart") or [])
+                              if isinstance(r, dict)],
+                    "copy": [r for r in (seats.get("copy") or [])
+                             if isinstance(r, dict)]})
     return n
 
 

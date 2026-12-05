@@ -137,18 +137,25 @@ class GateTest(_Base):
         for secret in ("entry", "stop", "target", "price", "levels_detail"):
             self.assertNotIn(secret, data)
 
-    def test_the_root_goes_to_the_map_not_to_a_json_blob(self):
+    def test_the_root_goes_to_the_app_not_to_a_json_blob(self):
         # Without a cookie the gate answers first: a stranger lands on /login,
         # never on a JSON blob and never on the numbers.
         code, headers, _ = self.get("/", accept="text/html")
         self.assertEqual(code, 302)
         self.assertEqual(headers.get("Location"), "/login")
-        # With a cookie the same URL leads to the desk itself.
+        # With a cookie the same URL leads to the desk itself. The front door is
+        # the TABBED APP now (the map is one of its tabs), and /map must still
+        # answer on its own so an old bookmark and the installed icon keep
+        # working -- both halves are asserted, because the second is the one a
+        # redirect change can silently break.
         _, cookie = self.login()
         code, headers, _ = self.get("/", cookie=cookie.split(";")[0],
                                     accept="text/html")
         self.assertEqual(code, 302)
-        self.assertEqual(headers.get("Location"), "/map")
+        self.assertEqual(headers.get("Location"), "/app")
+        code, _h, _b = self.get("/map", cookie=cookie.split(";")[0],
+                                accept="text/html")
+        self.assertEqual(code, 200)
 
     def test_repeated_wrong_guesses_are_throttled(self):
         for _ in range(app.GATE_MAX_FAILS):
