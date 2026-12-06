@@ -7121,6 +7121,28 @@ class GapTest(unittest.TestCase):
         self.assertIsInstance(d["gaps"], list)
         self.assertIsInstance(d["gap_lines"], list)
 
+    def test_the_page_reads_the_gaps_from_where_the_payload_puts_them(self):
+        """The bug this pins: the payload carries gaps at the ROOT, the page
+        read them from `analysis`, so `a.gap_lines` was undefined and the page
+        printed "ما في فجوات" while the card listed ten. A section that reads
+        the wrong path does not error -- it silently claims the opposite.
+
+        So assert the PATH, checked against a real payload rather than a guess.
+        """
+        with FakeFeed(mid=4100.0):
+            d = bot.map_payload()
+        self.assertIn("gaps", d, "gaps must be at the payload root")
+        self.assertNotIn("gaps", d.get("analysis") or {},
+                         "if this ever moves into analysis, update map.html too")
+        html = (pathlib.Path(bot.__file__).parent / "map.html").read_text()
+        self.assertIn("d.gap_lines", html)
+        self.assertIn("d.gaps", html)
+        # And not the wrong path anywhere in the gaps block.
+        start = html.index("const gl =")
+        block = html[start:start + 400]
+        self.assertNotIn("a.gap_lines", block)
+        self.assertNotIn("a.gaps", block)
+
     def test_a_gap_is_never_an_order(self):
         """A gap is a LEVEL, not a trade: the card must say so, or the owner
         reads a band as a signal the desk never gave."""

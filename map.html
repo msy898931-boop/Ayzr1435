@@ -462,8 +462,11 @@ function render(d){
   // Fair value gaps. The server already built the sentences with gap_lines()
   // and escaped nothing user-typed (a band is two numbers), so the page paints
   // the same strings the Telegram card prints -- one producer, two views.
-  const gl = (a && a.gap_lines) || [];
-  const gg = (a && a.gaps) || [];
+  // Read from `d`, NOT `a`: gaps sit at the payload root (beside `report`),
+  // not inside `analysis`. Reading `a.gap_lines` silently yielded undefined and
+  // the page claimed "no gaps" while the card listed ten.
+  const gl = (d && d.gap_lines) || [];
+  const gg = (d && d.gaps) || [];
   document.getElementById("gaps").innerHTML = gl.length
     ? gl.map((t,i)=>{
         const g = gg[i] || {};
