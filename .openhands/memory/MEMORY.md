@@ -1785,3 +1785,21 @@ Detail for all of these lives in `MARKETDESK.md`; the daily log is `2026-11-02.m
 - ⚠ `/verify` is **GET `?side=`**; `/reserve` takes **`kind`** (smart|copy).
   Browser smoke tests write REAL rows into `data/seats.json` — clean up after.
 - Baseline: 576 tests, ruff 48, mypy 3.
+
+## Gaps + self-refreshing plans (2026-11-17, `4259771`, deployed)
+
+- ⭐ **Gaps are recomputed on every read and never stored** — so they cannot go
+  stale by construction. `bars()` is cached per frame, so this is FREE:
+  measured 0 extra HTTP calls, 1 ms. `map_payload` reads them out of the
+  `report` it already builds; do not add a second scan or a cache.
+- ⭐ **The gap's confirming bar must be CLOSED** (`closed()`, not raw bars) or
+  the detector is reading the future. Bands are positioned against ONE live
+  price, never their own frame's close.
+- ⭐ **`refresh_plans` moves a plan ONLY when its latch is already spent**, and
+  never the plan that fired this cycle — otherwise it steals the trade the plan
+  was armed for. `stale` is reported, never rewritten. Verify a moved plan
+  still RE-ARMS (the stale latch must clear) or the refresh disarms it.
+- ⚠ **`selftest()` and `test_every_menu_action_is_wired` keep their own
+  hand-written lists** — a new card/action is invisible to both until added.
+- ⚠ **Measure the ruff baseline, don't trust the recorded number** (44 on
+  current ruff, not the 16 in AGENTS.md). Suite is **614**, not 42.
