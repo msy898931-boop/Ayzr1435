@@ -399,6 +399,10 @@ PLANS_PATH = DATA / "plans.json"
 # it is spelled as a literal here because that constant is defined later in the
 # module and this line runs at import.
 PLAN_EPS_PTS = float(os.environ.get("DESK_PLAN_EPS", "3") or "3")
+# How far a level may drift before a scenario is "far" rather than "live",
+# in 1h ATRs. Beyond this the desk cannot reach it in a session, so it is a
+# note and not a scenario. Only ever REPORTED, never acted on by itself.
+STALE_ATR = float(os.environ.get("DESK_PLAN_STALE_ATR", "3") or "3")
 
 
 def _parse_plans(spec: str) -> tuple[dict, ...]:
@@ -438,6 +442,12 @@ def _parse_plans(spec: str) -> tuple[dict, ...]:
             "conf": str(p.get("conf") or "").strip(),
             "size": str(p.get("size") or "").strip(),
             "why": str(p.get("why") or "").strip(),
+            # Provenance survives a reload: a level the desk moved on its own
+            # must still say so after a restart, or the owner finds a number he
+            # never wrote with nothing to explain it.
+            **({"refreshed_from": float(p["refreshed_from"]),
+                "refreshed_at": str(p.get("refreshed_at") or "")}
+               if p.get("refreshed_from") is not None else {}),
         })
     return tuple(out)
 
@@ -936,6 +946,7 @@ SUBMENUS = {
         [("🗺️ خريطة المناطق", "map"), ("📰 الأخبار", "news")],
         [("⏰ قبل الخبر", "news_prep"), ("🔔 نتيجة خبر", "news_result")],
         [("🎬 السيناريوهات", "scenarios"), ("🔔 المستويات", "levels")],
+        [("🕳 الفجوات السعرية", "gaps")],
         [("🎯 السيناريوهات المسلّحة", "plans")],
         [("↩️ رجوع", "menu_back")],
     ],
@@ -1026,6 +1037,8 @@ TEXT_ACTIONS = {
     "ayzr": "ayzr", "تحليلي الخاص": "myread", "الخاص": "myread",
     "/myread": "myread", "myread": "myread",
     "سيناريوهات": "scenarios", "مستويات": "levels", "مفتوحة": "open",
+    "فجوات": "gaps", "الفجوات": "gaps", "فجوة": "gaps", "الفجوة": "gaps",
+    "فجوات سعرية": "gaps", "الفجوات السعرية": "gaps", "gaps": "gaps",
     "مسلح": "plans", "المسلحة": "plans", "السيناريوهات المسلحة": "plans",
     "خطط": "plans", "الخطط": "plans",
     "الصفقات": "open", "سجل": "journal_menu", "السجل": "journal_menu",
@@ -2024,6 +2037,42 @@ def card_levels() -> str:
     lines.append("<b>دعوم (تحت):</b>")
     lines += [f"  🔻 {num(x)}" for x in sup[:4]] or ["  —"]
     lines.append("\n<i>مستويات من قمم/قيعان سابقة على فريم الساعة.</i>")
+    return "\n".join(lines)
+
+
+def card_gaps() -> str:
+    """The fair value gaps as a Telegram card -- the same list the page prints.
+
+    Reads `gaps()` once and formats with `gap_lines()`, the one producer both
+    surfaces use, so the card and the map cannot describe a band differently.
+    """
+    try:
+        m = read_market()
+    except Exception:  # noqa: BLE001
+        return "🔔 ما قدرت أقرأ السوق الآن — جرّب بعد شوي."
+    live = m.get("live") or 0
+    if live <= 0:
+        return "🔔 ما في سعر حقيقي الآن — الفجوات بتحتاج سعر حي."
+    found = gaps(live)
+    lines = [f"🕳 <b>الفجوات السعرية</b> — {SYMBOL}",
+             f"السعر الحالي <b>{num(live)}</b>", ""]
+    lines += gap_lines(found, limit=8)
+    if found:
+        above = [g for g in found if g["above"]]
+        below = [g for g in found if not g["above"] and not g.get("inside")]
+        lines.append("")
+        if above:
+            lines.append(f"🔺 أقرب فجوة فوقك: <b>{num(above[0]['lo'])}</b> "
+                         f"({above[0]['tf']})")
+        if below:
+            lines.append(f"🔻 أقرب فجوة تحتك: <b>{num(below[0]['hi'])}</b> "
+                         f"({below[0]['tf']})")
+    # The disclaimer is unconditional: an empty list is also a reading the owner
+    # may act on ("ما في فجوات" is not "ادخل"), so it must carry the same
+    # warning as a full one.
+    lines += ["",
+              ("<i>الفجوة منطقة سعرية مش متوازنة — السعر بيرجع كثير يملّيها. "
+               "مش أمر دخول.</i>")]
     return "\n".join(lines)
 
 
@@ -3059,6 +3108,165 @@ def divergence_read() -> list[dict]:
         except Exception:  # noqa: BLE001 - one frame must not kill the read
             continue
     return out
+
+
+# ── FAIR VALUE GAPS ──────────────────────────────────────────────────────────
+# The owner asked for "الفجوات" on the app and on the bot, refreshed by itself.
+# A fair value gap is a three-bar imbalance: the middle bar moves so fast that
+# the wicks of the bars either side never overlap, leaving a band of prices that
+# traded in one direction only. Price tends to come back and "fill" it.
+#
+#   bullish FVG : bar[i-1].high <  bar[i+1].low   -> the band is [prev.high, next.low]
+#   bearish FVG : bar[i-1].low  >  bar[i+1].high  -> the band is [next.high, prev.low]
+#
+# NO LOOK-AHEAD, and this is the whole correctness argument: the band is only
+# knowable once bar[i+1] has CLOSED, because until then its low/high can still
+# move. So the detector walks CLOSED bars and reads bar[i+1] only as a completed
+# bar. A gap whose band was never touched is "open"; the moment a later bar
+# trades into it, the part it reached is filled, and a fully traded band is
+# dropped. Nothing is cached -- the list is rebuilt from bars on every read, so
+# it cannot be stale by construction.
+GAP_TFS = ("1h", "30m", "15m", "5m")
+GAP_MIN_ATR = 0.10        # a band thinner than this fraction of ATR is noise
+GAP_LOOKBACK = 80         # bars scanned per frame
+GAP_MAX_SHOW = 4          # per frame, nearest first
+
+
+def _gap_scan(b: list[dict], tf: str) -> list[dict]:
+    """Every still-open FVG band in one frame, widest-first.
+
+    `b` must be CLOSED bars, oldest first. Filled bands are dropped; a band that
+    price has eaten into keeps only its remaining part, so "فجوة مفتوحة" always
+    means the prices still left to fill.
+
+    Deliberately reports NO position: where a band sits relative to "now" is a
+    question about the LIVE price, and a frame's own last close can be an hour
+    old on the 1h. Positioning happens once, in `gaps()`, against one price.
+    """
+    if len(b) < 4:
+        return []
+    a = atr(b, 14)
+    if not a or a <= 0:
+        return []
+    floor = a * GAP_MIN_ATR
+    win = b[-GAP_LOOKBACK:]
+    out: list[dict] = []
+    for i in range(1, len(win) - 1):
+        prev, nxt = win[i - 1], win[i + 1]
+        ph, pl = float(prev["high"]), float(prev["low"])
+        nh, nl = float(nxt["high"]), float(nxt["low"])
+        if ph < nl:                       # bullish imbalance
+            lo, hi, kind = ph, nl, "bull"
+        elif pl > nh:                     # bearish imbalance
+            lo, hi, kind = nh, pl, "bear"
+        else:
+            continue
+        if hi - lo < floor:
+            continue
+        orig = hi - lo
+        # Walk the bars AFTER the gap, oldest first: that is the order price
+        # actually met them in, so the fill is the real one and not a guess.
+        for x in win[i + 2:]:
+            xh, xl = float(x["high"]), float(x["low"])
+            if kind == "bull":
+                if xl <= lo:              # traded through the floor: gone
+                    hi = lo
+                    break
+                hi = min(hi, xl)          # ate into it from above
+            else:
+                if xh >= hi:
+                    hi = lo
+                    break
+                lo = max(lo, xh)
+        size = hi - lo
+        if size < floor:                  # filled, or worn down to noise
+            continue
+        out.append({
+            "tf": tf, "kind": kind,
+            "lo": round(lo, 2), "hi": round(hi, 2),
+            "size_pts": round(size, 1),
+            "filled": round(max(0.0, 1.0 - size / orig) * 100),
+            "size_atr": round(size / a, 2),
+        })
+    return out
+
+
+def gaps(live: float) -> list[dict]:
+    """The open fair value gaps across the frames, nearest to `live` first.
+
+    Always rebuilt from the bars, never stored: the owner asked for gaps that
+    keep themselves current, and the only way a derived value can never go stale
+    is to never remember it. Every band is positioned against the ONE live price
+    passed in, so a 1h gap is not placed by an hour-old close.
+
+    Bands that OVERLAP are one band, reported once at its highest frame with the
+    lower frames listed as confirmation. Without this the same 3768-3778 zone
+    arrived three times (1h, 30m, 15m) and a tape with six bands read as
+    twenty-five -- which is not more information, it is the same information
+    repeated until it looks like noise.
+    """
+    raw: list[dict] = []
+    for tf in GAP_TFS:                      # 1h first: the highest frame wins
+        with suppress(Exception):           # one dead frame, not a dead read
+            raw.extend(_gap_scan(closed(bars(tf, 300), tf), tf))
+    kept: list[dict] = []
+    for g in raw:
+        host = next((k for k in kept
+                     if g["lo"] <= k["hi"] and g["hi"] >= k["lo"]), None)
+        if host is not None:
+            # UNION, not truncation: if a 5m band runs past the 1h band that
+            # hosts it, the extra prices are still an imbalance. Keeping only
+            # the host's narrower edges would hide real prices.
+            host["lo"] = min(host["lo"], g["lo"])
+            host["hi"] = max(host["hi"], g["hi"])
+            host["size_pts"] = round(host["hi"] - host["lo"], 1)
+            if g["tf"] not in host["also"]:
+                host["also"].append(g["tf"])
+            continue
+        kept.append({**g, "also": []})
+    for g in kept:
+        if live > g["hi"]:
+            g["dist"], g["above"], g["inside"] = round(live - g["hi"], 1), False, False
+        elif live < g["lo"]:
+            g["dist"], g["above"], g["inside"] = round(g["lo"] - live, 1), True, False
+        else:
+            g["dist"], g["above"], g["inside"] = 0.0, False, True
+    kept.sort(key=lambda g: (abs(g["dist"]), -g["size_atr"]))
+    return kept
+
+
+def gap_lines(found: list[dict], limit: int = 6) -> list[str]:
+    """The gap section as owner-facing Arabic lines -- ONE producer.
+
+    The map page, the Telegram card and the report all print these strings, so
+    no surface can describe the same gap differently.
+    """
+    gs = found[:limit]
+    if not gs:
+        return ["ما في فجوات سعرية مفتوحة على الفريمات — السوق متوازن."]
+    lines: list[str] = []
+    for g in gs:
+        side = "🟢 فجوة صاعدة" if g["kind"] == "bull" else "🔴 فجوة هابطة"
+        if g.get("inside"):
+            where = "السعر جوّاتها"
+        elif g["above"]:
+            where = f"فوق السعر بـ {_pts(g['dist'])}"
+        else:
+            where = f"تحت السعر بـ {_pts(g['dist'])}"
+        fill = f" · متملّية {g['filled']}%" if g["filled"] else " · مفتوحة"
+        also = f" + {'/'.join(g['also'])}" if g.get("also") else ""
+        lines.append(f"{side} ({g['tf']}{also}) {g['lo']:.2f}–{g['hi']:.2f} · "
+                     f"{where}{fill}")
+    return lines
+
+
+def _pts(v: float) -> str:
+    """A distance in points: a whole number when it is one, else one decimal.
+
+    "تحت السعر بـ 0" for a band 0.2 away reads as a bug; "بـ 0.2" reads as the
+    measurement it is.
+    """
+    return f"{v:.0f}" if abs(v - round(v)) < 0.05 else f"{v:.1f}"
 
 
 def daily_analysis(now: datetime | None = None,
@@ -4272,6 +4480,11 @@ def map_payload() -> dict:
         "read": read,
         "daily": daily,
         "armed": armed,
+        # The gaps come from the report this call already built, not a second
+        # scan: `report` recomputes them from the same frames, so reading its
+        # copy is both cheaper and the only way the two can never disagree.
+        "gaps": (report or {}).get("gaps") or [],
+        "gap_lines": (report or {}).get("gap_lines") or [],
         "clock": _clock(datetime.now(UTC)),
         "tz": TZ_LABEL,
     }
@@ -4407,6 +4620,13 @@ def report_payload(m: dict | None = None,
     with suppress(Exception):
         plan_d = plan(m)
 
+    # The fair value gaps, rebuilt from the frames on every read. Recomputed
+    # rather than stored, so the page can never show a band the market has
+    # already filled.
+    gap_list: list[dict] = []
+    with suppress(Exception):
+        gap_list = gaps(live) if live > 0 else []
+
     out = {
         "symbol": SYMBOL,
         "live": live,
@@ -4425,6 +4645,8 @@ def report_payload(m: dict | None = None,
         "fib": fib_levels(live) if live > 0 else {},
         "fib_line": fib_read(live) if live > 0 else "",
         "divergence": divergence_read() if live > 0 else [],
+        "gaps": gap_list,
+        "gap_lines": gap_lines(gap_list) if live > 0 else [],
         "fragility": _fragility_note(m) if live > 0 else None,
         "sessions": sessions,
         "days": days,
@@ -8126,6 +8348,7 @@ def dispatch(action: str) -> str:
         "scenarios": card_scenarios,
         "plans": plans_listing,
         "levels": card_levels,
+        "gaps": card_gaps,
         "map": card_map,
         "report": card_report,
         "myread": card_myread,
@@ -9879,6 +10102,145 @@ def _take_plan(tg: Telegram, allow: set[str], fired: dict) -> None:
         tg.send(c, _plan_open_card(plan, p, row, fired.get("vol")), menu_reply_kb(c))
 
 
+def _plan_status(plan: dict, live: float, res: list[float],
+                 sup: list[float], atr_1h: float | None) -> dict:
+    """Is this armed plan still worth watching? Pure, so a test pins the rule.
+
+    The owner asked for the scenarios to keep themselves current. The honest
+    version of that is not "move them every hour" -- it is to say WHICH ones have
+    been overtaken by the tape, because a plan pointing at a level the market
+    left behind yesterday is a promise that can never pay.
+
+    Three states, each earned by a measurable test -- never by a feeling:
+
+      fired  -- price is already past the level in the plan's direction. The
+                event this plan waited for has HAPPENED; watching it again can
+                only fire on a stale approach. This is the one that must speak.
+      stale  -- the level is further than STALE_ATR from the price. Not wrong,
+                just no longer about this market; the desk cannot reach it in a
+                session, so it is a note, not a scenario.
+      active -- everything else. Leave it alone.
+
+    A missing ATR or missing levels returns "active": a data gap must never be
+    the reason the desk rewrites the owner's own scenario.
+    """
+    lvl = float(plan["level"])
+    long_side = plan["direction"] == "long"
+    eps = PLAN_EPS_PTS
+    # A break's event has happened once price is beyond the level on the plan's
+    # side; a reject's is spent once price has crossed to the far side, because
+    # the wick-and-return it waited for can no longer form on the right side.
+    if plan["kind"] == "break":
+        if (live >= lvl + eps) if long_side else (live <= lvl - eps):
+            return {"state": "fired", "why": "السعر تجاوز المستوى — الحدث صار"}
+    elif (live < lvl - eps) if long_side else (live > lvl + eps):
+        return {"state": "fired", "why": "السعر عبر المستوى — الارتداد صار"}
+    if (isinstance(atr_1h, (int, float)) and atr_1h > 0
+            and abs(lvl - live) / atr_1h > STALE_ATR):
+        return {"state": "stale",
+                "why": f"بعيد {abs(lvl - live) / atr_1h:.1f}× تقلّب الساعة"}
+    return {"state": "active", "why": ""}
+
+
+def plan_statuses(m: dict | None = None) -> list[dict]:
+    """Every armed plan with its status and the level that would replace it.
+
+    The replacement is the NEAREST live level on the correct side of price for
+    the plan's direction and kind -- a break-long watches the resistance above,
+    a reject-long watches the support below. It is a PROPOSAL: nothing here
+    writes. `refresh_plans()` is the only writer, and it announces every move.
+    """
+    if not PLANS:
+        return []
+    m = m or read_market()
+    live = m.get("live") or 0
+    if live <= 0:
+        return []
+    res, sup = _levels(live)
+    atr_1h = (m.get("atrs") or {}).get("1h")
+    out: list[dict] = []
+    for plan in PLANS:
+        st = _plan_status(plan, live, res, sup, atr_1h)
+        # Which side the replacement should come from. A break-long is waiting
+        # for a ceiling to give way; a reject-long is waiting for a floor to
+        # hold. So the kind decides the side, not the direction alone.
+        long_side = plan["direction"] == "long"
+        want_above = (plan["kind"] == "break") == long_side
+        pool = res if want_above else sup
+        near = min(pool, key=lambda x: abs(x - live)) if pool else None
+        out.append({"plan": plan, **st, "live": live, "suggest": near,
+                    "suggest_dist": round(abs(near - live), 1) if near else None})
+    return out
+
+
+def refresh_plans(m: dict | None = None,
+                  spent: set[str] | None = None,
+                  skip: set[str] | None = None) -> list[dict]:
+    """Re-point the plans the tape has overtaken, and say what changed.
+
+    Writes ONLY when a plan is "fired" (its event already happened, so it can
+    never fire honestly again) and a live level exists to replace it with. The
+    owner's label, targets and note are carried across untouched -- what changes
+    is the LEVEL, because that is the only field the market invalidated.
+
+    A "stale" plan is reported but NOT rewritten: it is far, not wrong, and the
+    owner may be holding it for a level he expects the market to travel to. Only
+    a plan whose trigger is provably behind the price is moved, because that one
+    is not a scenario any more -- it is a false alarm waiting to happen.
+
+    `spent` is the set of plan ids whose latch is already SET: the desk has
+    already detected and announced that trigger. A plan whose trigger has not
+    been spent yet is never moved, because "price is past the level" and "a bar
+    closed past the level" can both be true in the same cycle -- and re-pointing
+    first would steal the very trade the plan existed to catch. `skip` is the
+    plans that fired THIS cycle, for the same reason.
+
+    Returns the list of changes so the caller can TELL him. Never silent: a
+    scenario that changes shape without a word is worse than a stale one.
+    """
+    sts = plan_statuses(m)
+    if not sts:
+        return []
+    spent = spent or set()
+    skip = skip or set()
+    moved: list[dict] = []
+    new_plans: list[dict] = []
+    for s in sts:
+        p = dict(s["plan"])
+        pid = p["id"]
+        # Only a plan whose trigger is spent, not firing now, and whose new
+        # level actually differs. Anything else is left exactly as he wrote it.
+        if (s["state"] == "fired" and s["suggest"] is not None
+                and pid in spent and pid not in skip
+                and float(s["suggest"]) != float(p["level"])):
+            old = p["level"]
+            p["level"] = float(s["suggest"])
+            p["refreshed_from"] = old
+            p["refreshed_at"] = _utcnow()
+            moved.append({"id": pid, "label": p.get("label") or "",
+                          "old": old, "new": p["level"], "why": s["why"]})
+        new_plans.append(p)
+    if moved:
+        save_plans(new_plans)
+        globals()["PLANS"] = load_plans()
+    return moved
+
+
+def _refresh_msg(moved: list[dict], live: float) -> str:
+    """The message that announces a scenario re-point -- one line per move."""
+    lines = ["🔄 <b>حدّثت السيناريوهات المسلّحة لحالها</b>",
+             f"السعر الحالي <b>{num(live)}</b>", ""]
+    for mv in moved:
+        head = f"<b>{esc(mv['label'])}</b>" if mv["label"] else f"#{esc(mv['id'])}"
+        lines.append(f"{head}: <b>{num(mv['old'])}</b> ← "
+                     f"<b>{num(mv['new'])}</b>")
+        lines.append(f"   <i>{esc(mv['why'])} — المستوى القديم صار ورا السعر، "
+                     f"ما بقى ينفع.</i>")
+    lines += ["", ("<i>غيّرت المستوى بس — الثقة والأهداف وملاحظاتك متل ما هي. "
+                   "الحدث اللي كنت تستناه صار، فحوّلت المراقبة لأقرب مستوى حي.</i>")]
+    return "\n".join(lines)
+
+
 def plans_listing() -> str:
     """The armed plans as a card: what the desk is watching FOR.
 
@@ -9892,14 +10254,24 @@ def plans_listing() -> str:
                 "البوت بيراقبهن وبيبعتلك لحظة ما يتحققو.")
     lines = ["🎯 <b>السيناريوهات المسلّحة</b>",
              "<i>البوت بيراقب هدول وبيبعتلك لحظة ما ينطلقو.</i>", ""]
+    # Status is a NICETY on this card, never a requirement: a dead feed must
+    # still show him his scenarios, so a failed read leaves every badge "حي".
+    status: dict[str, str] = {}
+    with suppress(Exception):
+        status = {s["plan"]["id"]: s["state"] for s in plan_statuses()}
     for i, p in enumerate(plans, 1):
         d = p["direction"]
         arrow = "🟢 شراء" if d == "long" else "🔴 بيع"
         kind_txt = "كسر بإغلاق" if p["kind"] == "break" else "فيتل وارتجاع"
+        st = status.get(p["id"], "active")
+        badge = {"fired": " 🔄 محدّث", "stale": " ⏳ بعيد"}.get(st, " ✅ حي")
         lines.append(f"<b>{i}.</b> {arrow} · {kind_txt} عند "
-                     f"<b>{num(p['level'])}</b>")
+                     f"<b>{num(p['level'])}</b>{badge}")
         if p["label"]:
             lines.append(f"   <i>{esc(p['label'])}</i>")
+        if p.get("refreshed_from") is not None:
+            lines.append(f"   🔄 كنت مراقب <b>{num(p['refreshed_from'])}</b> — "
+                         f"السعر تجاوزه فحوّلتها.")
         if p["targets"]:
             lines.append("   🎯 " + " → ".join(num(t) for t in p["targets"]))
         bits = []
@@ -9909,7 +10281,8 @@ def plans_listing() -> str:
             bits.append(f"الحجم {p['size']}")
         if bits:
             lines.append("   " + " · ".join(bits))
-    lines += ["", "<i>المستويات من قراءتك — البوت ما بيغيّرهن.</i>"]
+    lines += ["", ("<i>المستويات من قراءتك. البوت بيراقبهن وبيحدّث المستوى "
+                   "لحاله بس لما السعر يتجاوزه — وبيخبرك كل مرة.</i>")]
     return "\n".join(lines)
 
 
@@ -10518,6 +10891,19 @@ def desk_tick(tg: Telegram, allow: set[str], seen: dict) -> None:
     fired = plans_watch(seen)
     if fired:
         _take_plan(tg, allow, fired)
+    # The scenarios keep themselves current. This runs AFTER `plans_watch` and
+    # after the trade it may have taken, so a plan that just fired is never
+    # re-pointed out from under the trade it produced. `spent` is the latch map
+    # plans_watch already keeps: a plan whose trigger has not been detected yet
+    # is not touched, because moving it would steal the event it was armed for.
+    with suppress(Exception):
+        spent = set((seen.get("plans") or {}).keys())
+        just = {fired["plan"]["id"]} if fired else set()
+        moved = refresh_plans(spent=spent, skip=just)
+        if moved:
+            live = fired["live"] if fired else (read_market().get("live") or 0)
+            for c in _desk_chats(allow):
+                tg.send(c, _refresh_msg(moved, live))
     # PLANS-ONLY: the book now closes here. Everything below is the engine
     # taking its OWN trades -- the day cap announcement, the rest clock, the
     # pullback parking, the immediate entry with its pre-trade note. The owner
@@ -10807,7 +11193,10 @@ def selftest() -> int:
     print("== news_prep ==", card_news_prep()[:120].replace("\n", " "))
     print("== news_result ==", card_news_result_latest()[:120].replace("\n", " "))
     print("== scenarios ==", card_scenarios()[:120].replace("\n", " "))
+    print("== gaps ==", card_gaps()[:120].replace("\n", " "))
     print("== plans ==", plans_listing()[:120].replace("\n", " "))
+    print("== plan status ==", str([(s["plan"]["id"], s["state"])
+                                    for s in plan_statuses()])[:120])
     print("== journal ==", journal_menu_text().replace("\n", " | "))
     print("== open ==", card_open()[:80].replace("\n", " "))
     print("== action ==", card_action().replace("\n", " | ")[:160])

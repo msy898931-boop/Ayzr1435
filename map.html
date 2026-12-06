@@ -208,6 +208,11 @@
     </div>
   </div>
 
+  <h2 id="gaps-h">🕳️ الفجوات السعرية — بتتحدّث لحالها</h2>
+  <div class="card">
+    <div id="gaps" class="muted">—</div>
+  </div>
+
   <h2 id="daily">📊 التحليل اليومي — نفس تقرير البوت حرفياً</h2>
   <div class="card">
     <div id="daily-body" class="muted">—</div>
@@ -453,6 +458,22 @@ function render(d){
   document.getElementById("diverg").innerHTML = dv.length
     ? dv.map(x=>`<div class="${x.tone==="warn"?"warn":"info"}" style="margin-bottom:8px">${x.text}</div>`).join("")
     : `<div class="muted">ما في دايفرجنس واضح هلّق.</div>`;
+
+  // Fair value gaps. The server already built the sentences with gap_lines()
+  // and escaped nothing user-typed (a band is two numbers), so the page paints
+  // the same strings the Telegram card prints -- one producer, two views.
+  const gl = (a && a.gap_lines) || [];
+  const gg = (a && a.gaps) || [];
+  document.getElementById("gaps").innerHTML = gl.length
+    ? gl.map((t,i)=>{
+        const g = gg[i] || {};
+        const cls = g.kind === "bull" ? "sup" : "res";
+        return `<div style="margin-bottom:8px"><span class="val ${cls}">${esc(t)}</span>`
+          + (g.size_atr ? ` <span class="muted">· سماكة ${g.size_atr.toFixed(2)}× تقلّب</span>` : "")
+          + `</div>`;
+      }).join("")
+      + `<div class="muted" style="margin-top:6px">الفجوة منطقة سعرية مش متوازنة — السعر بيرجع كثير يملّيها. مش أمر دخول.</div>`
+    : `<div class="muted">ما في فجوات سعرية مفتوحة هلّق — السوق متوازن.</div>`;
 
   // The full report -- the SAME engine the bot's "التحليل التفصيلي" card reads,
   // straight from map.json's report key. One report, two views.

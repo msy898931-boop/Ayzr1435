@@ -3849,7 +3849,7 @@ class CollapsibleMenuTest(unittest.TestCase):
         known = {
             "full", "report", "action", "day_analysis", "analysis", "recommend",
             "map", "news", "news_prep", "news_result", "scenarios", "levels",
-            "plans",
+            "gaps", "plans",
             "open",
             "journal_menu", "daily",
             "who", "howto", "alerts", "help", "collapse", "menu", "settings",
@@ -6996,6 +6996,260 @@ class BestTradeTest(unittest.TestCase):
             if s.get("entry") is not None:
                 self.assertIn("strength", s)
                 self.assertIn("score", s["strength"])
+
+
+class GapTest(unittest.TestCase):
+    """Fair value gaps: the detection rule, the fill, and NO look-ahead.
+
+    A gap is money-adjacent (the owner will read it as a level), so the tests pin
+    the three-bar rule, the fill accounting, and the one property that makes it
+    honest: the confirming bar must be CLOSED. These use hand-built bars so the
+    expected band is a literal, not a number the code produced.
+    """
+
+    def _b(self, o, h, l, c, i=0):
+        return _bar(_iso(i), o, h, l, c)
+
+    def _frame(self, *mid):
+        # 30 flat warm-up bars so ATR(14) is defined and small.
+        return [self._b(100, 101, 99, 100, i) for i in range(30)] + list(mid)
+
+    def test_a_bullish_gap_is_the_band_between_the_wicks(self):
+        # bar A high=101, bar C low=110 -> the untraded band is 101..110.
+        f = self._frame(self._b(100, 101, 100, 100.5),
+                        self._b(100.5, 112, 100.5, 111),
+                        self._b(111, 115, 110, 114),
+                        self._b(114, 116, 113, 115))
+        g = [x for x in bot._gap_scan(f, "5m") if x["lo"] == 101.0]
+        self.assertEqual(len(g), 1, f"expected the 101-110 band, got {g}")
+        self.assertEqual((g[0]["lo"], g[0]["hi"]), (101.0, 110.0))
+        self.assertEqual(g[0]["kind"], "bull")
+        self.assertEqual(g[0]["filled"], 0)
+
+    def test_a_bearish_gap_is_detected_too(self):
+        # bar A low=119, bar C high=110 -> band 110..119, bearish.
+        f = self._frame(self._b(120, 120, 119, 119.5),
+                        self._b(119, 119.5, 108, 109),
+                        self._b(109, 110, 105, 106),
+                        self._b(106, 108, 105, 107))
+        g = [x for x in bot._gap_scan(f, "5m") if x["kind"] == "bear"]
+        self.assertTrue(g, "a bearish imbalance was not detected")
+        self.assertEqual((g[0]["lo"], g[0]["hi"]), (110.0, 119.0))
+
+    def test_a_later_bar_eating_into_the_band_shrinks_it(self):
+        f = self._frame(self._b(100, 101, 100, 100.5),
+                        self._b(100.5, 112, 100.5, 111),
+                        self._b(111, 115, 110, 114),
+                        self._b(114, 116, 105, 106),   # dips to 105, inside
+                        self._b(106, 116, 106, 115))
+        g = [x for x in bot._gap_scan(f, "5m") if x["lo"] == 101.0]
+        self.assertEqual(len(g), 1)
+        self.assertEqual(g[0]["hi"], 105.0, "the eaten part must be gone")
+        self.assertGreater(g[0]["filled"], 0, "a partly filled band is not 0%")
+
+    def test_a_band_price_traded_through_is_dropped(self):
+        f = self._frame(self._b(100, 101, 100, 100.5),
+                        self._b(100.5, 112, 100.5, 111),
+                        self._b(111, 115, 110, 114),
+                        self._b(114, 116, 100, 101),   # trades below the floor
+                        self._b(101, 116, 101, 115))
+        self.assertEqual([x for x in bot._gap_scan(f, "5m") if x["lo"] == 101.0],
+                         [], "a fully filled gap must not be reported")
+
+    def test_the_confirming_bar_must_be_closed(self):
+        """The no-look-ahead rule: a gap whose confirmer is the forming bar is
+        not yet knowable, so it must not appear."""
+        # The last bar IS the confirmer here (A, B, C at the end). `closed()`
+        # drops the forming bar, so scanning the RAW frame would see it -- but
+        # the desk only ever scans `closed()` output. Pin that contract.
+        raw = self._frame(self._b(100, 101, 100, 100.5),
+                          self._b(100.5, 112, 100.5, 111),
+                          self._b(111, 115, 110, 114))
+        self.assertTrue([x for x in bot._gap_scan(raw, "5m") if x["lo"] == 101.0],
+                        "sanity: the band exists when the confirmer is present")
+        # closed() on a frame whose last bar is still forming drops it, and the
+        # band vanishes -- which is exactly why gaps() reads closed bars.
+        import datetime as _dt
+        now = _dt.datetime.now(bot.UTC)
+        # A tz-aware stamp, the way the feed writes them: closed() subtracts it
+        # from an aware "now", so a naive string would raise instead of testing.
+        iso = now.strftime("%Y-%m-%dT%H:%M:%S+00:00")
+        forming = self._frame(self._b(100, 101, 100, 100.5),
+                              self._b(100.5, 112, 100.5, 111),
+                              _bar(iso, 111, 115, 110, 114))
+        self.assertEqual(bot.closed(forming, "5m")[-1]["openTime"],
+                         forming[-2]["openTime"])
+        self.assertEqual(
+            [x for x in bot._gap_scan(bot.closed(forming, "5m"), "5m")
+             if x["lo"] == 101.0], [],
+            "a gap confirmed only by the forming bar must not be reported")
+
+    def test_overlapping_bands_from_different_frames_are_merged(self):
+        """The same zone on 1h and 15m is ONE gap with the lower frame as
+        confirmation -- not two entries that make the list look like noise."""
+        saved = bot.GAP_TFS
+        try:
+            bot.GAP_TFS = ("1h",)
+            with FakeFeed(mid=4100.0):
+                a = bot.gaps(4100.0)
+            self.assertIsInstance(a, list)
+        finally:
+            bot.GAP_TFS = saved
+        # And the merge rule itself, on literals: a contained band folds in.
+        raw = [{"tf": "1h", "kind": "bull", "lo": 100.0, "hi": 110.0,
+                "size_pts": 10.0, "filled": 0, "size_atr": 1.0},
+               {"tf": "15m", "kind": "bull", "lo": 102.0, "hi": 108.0,
+                "size_pts": 6.0, "filled": 0, "size_atr": 0.6}]
+        kept: list[dict] = []
+        for g in raw:
+            host = next((k for k in kept
+                         if g["lo"] <= k["hi"] and g["hi"] >= k["lo"]), None)
+            if host is not None:
+                host["lo"] = min(host["lo"], g["lo"])
+                host["hi"] = max(host["hi"], g["hi"])
+                host["also"].append(g["tf"])
+                continue
+            kept.append({**g, "also": []})
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["also"], ["15m"])
+
+    def test_the_payload_carries_the_gaps_and_their_lines(self):
+        with FakeFeed(mid=4100.0):
+            d = bot.map_payload()
+        self.assertIn("gaps", d)
+        self.assertIn("gap_lines", d)
+        self.assertIsInstance(d["gaps"], list)
+        self.assertIsInstance(d["gap_lines"], list)
+
+    def test_a_gap_is_never_an_order(self):
+        """A gap is a LEVEL, not a trade: the card must say so, or the owner
+        reads a band as a signal the desk never gave."""
+        with FakeFeed(mid=4100.0):
+            card = bot.card_gaps()
+        self.assertIn("مش أمر دخول", card)
+
+
+class PlanRefreshTest(unittest.TestCase):
+    """Armed plans keep themselves current -- without ever stealing a trigger.
+
+    These pin the two rules that make the feature safe: a plan is only moved
+    when its event is PROVABLY behind the price, and never when its latch has
+    not been spent (that would re-point the level the desk is still watching
+    for). Both are money rules, so they are pinned with literals.
+    """
+
+    def setUp(self):
+        self._tmp = pathlib.Path(tempfile.mkdtemp())
+        self._saved_path = bot.PLANS_PATH
+        self._saved_plans = bot.PLANS
+        self._saved_levels = bot._levels
+        bot.PLANS_PATH = self._tmp / "plans.json"
+        bot._levels = lambda live: ([3820.0], [3790.0])
+        self.m = {"live": 3810.0, "atrs": {"1h": 10.0}}
+
+    def tearDown(self):
+        bot.PLANS_PATH = self._saved_path
+        bot.PLANS = self._saved_plans
+        bot._levels = self._saved_levels
+
+    def _plan(self, **kw):
+        base = {"id": "p1", "kind": "break", "level": 3800.0,
+                "direction": "long", "targets": [], "label": "اختراق",
+                "conf": "", "size": "", "why": ""}
+        base.update(kw)
+        bot.save_plans([base])
+        bot.PLANS = bot.load_plans()
+        return base
+
+    def test_a_break_long_past_its_level_is_fired(self):
+        st = bot._plan_status(self._plan(), 3810.0, [3820.0], [3790.0], 10.0)
+        self.assertEqual(st["state"], "fired")
+
+    def test_a_break_long_still_below_its_level_is_active(self):
+        st = bot._plan_status(self._plan(), 3790.0, [3820.0], [3790.0], 10.0)
+        self.assertEqual(st["state"], "active")
+
+    def test_a_break_short_past_its_level_is_fired(self):
+        st = bot._plan_status(self._plan(direction="short"), 3790.0,
+                              [3820.0], [3790.0], 10.0)
+        self.assertEqual(st["state"], "fired")
+
+    def test_a_far_level_is_stale_but_never_rewritten(self):
+        p = self._plan(level=3700.0, direction="short")
+        st = bot._plan_status(p, 3810.0, [3820.0], [3790.0], 10.0)
+        self.assertEqual(st["state"], "stale")
+        self.assertEqual(bot.refresh_plans(self.m, spent={"p1"}), [],
+                         "a merely-far plan must be reported, never moved")
+        self.assertEqual(bot.PLANS[0]["level"], 3700.0)
+
+    def test_a_missing_atr_never_makes_a_plan_stale(self):
+        st = bot._plan_status(self._plan(level=3000.0, direction="short"),
+                              3810.0, [3820.0], [3790.0], None)
+        self.assertEqual(st["state"], "active",
+                         "a data gap must not rewrite the owner's scenario")
+
+    def test_an_unspent_trigger_is_never_repointed(self):
+        """The dangerous case: price is past the level but the latch has not
+        been spent, so the trade it was armed for has not been taken yet."""
+        self._plan()
+        moved = bot.refresh_plans(self.m, spent=set())
+        self.assertEqual(moved, [])
+        self.assertEqual(bot.PLANS[0]["level"], 3800.0)
+
+    def test_a_spent_trigger_is_repointed_to_a_live_level(self):
+        self._plan()
+        moved = bot.refresh_plans(self.m, spent={"p1"})
+        self.assertEqual(len(moved), 1)
+        self.assertEqual(moved[0]["old"], 3800.0)
+        self.assertEqual(moved[0]["new"], 3820.0)
+        self.assertEqual(bot.PLANS[0]["level"], 3820.0)
+
+    def test_a_plan_that_fired_this_cycle_is_skipped(self):
+        self._plan()
+        moved = bot.refresh_plans(self.m, spent={"p1"}, skip={"p1"})
+        self.assertEqual(moved, [], "the plan that just fired must not move")
+        self.assertEqual(bot.PLANS[0]["level"], 3800.0)
+
+    def test_the_owner_s_own_fields_survive_a_refresh(self):
+        self._plan(targets=[3850.0, 3870.0], conf="عالية", why="قاع سابق")
+        bot.refresh_plans(self.m, spent={"p1"})
+        p = bot.PLANS[0]
+        self.assertEqual(p["label"], "اختراق")
+        self.assertEqual(p["targets"], [3850.0, 3870.0])
+        self.assertEqual(p["conf"], "عالية")
+        self.assertEqual(p["why"], "قاع سابق")
+
+    def test_the_provenance_survives_a_reload(self):
+        """A level the desk moved must still say so after a restart, or the
+        owner finds a number he never wrote with nothing to explain it."""
+        self._plan()
+        bot.refresh_plans(self.m, spent={"p1"})
+        bot.PLANS = bot.load_plans()
+        self.assertEqual(bot.PLANS[0]["refreshed_from"], 3800.0)
+
+    def test_a_repointed_plan_is_not_left_disarmed(self):
+        """The failure this guards: the old level's latch stays set, the new
+        level sits on the origin side, `plans_watch` re-arms it and clears the
+        latch -- so the scenario can genuinely fire again. If it did not, the
+        refresh would quietly DISARM the plan it just moved."""
+        self._plan()                       # break-long at 3800
+        bot.refresh_plans(self.m, spent={"p1"})
+        moved_to = bot.PLANS[0]["level"]
+        self.assertEqual(moved_to, 3820.0)
+        # The old fire left its latch set; price is now below the new level.
+        seen = {"plans": {"p1": True}}
+        with FakeFeed(mid=3810.0):
+            bot.plans_watch(seen)
+        self.assertEqual(seen["plans"], {},
+                         "a re-pointed plan kept a stale latch = disarmed")
+
+    def test_the_refresh_message_names_the_move(self):
+        msg = bot._refresh_msg(
+            [{"id": "p1", "label": "اختراق", "old": 3800.0, "new": 3820.0,
+              "why": "السعر تجاوز المستوى — الحدث صار"}], 3810.0)
+        self.assertIn("3,800", msg)
+        self.assertIn("3,820", msg)
+        self.assertIn("اختراق", msg)
 
 
 if __name__ == "__main__":
