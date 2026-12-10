@@ -5600,6 +5600,90 @@ class ArmedPlansTest(_DbCase):
                                           ' "kind": "sideways"}]'), ())
 
 
+class PlanOwnStopTest(unittest.TestCase):
+    """A scenario may carry the stop its own thesis needs.
+
+    The desk sizes every trade into a $8-12 risk window, which is right for a
+    trade the ENGINE picks off a level it also picked. An armed plan is
+    different: the owner wrote it against a structure ("فوق 3,714 رح يبطل
+    السيناريو"), and a 9-point stop inside that structure is a stop the market
+    takes out while the idea is still valid. These pin that his stop wins --
+    and that every plan WITHOUT one keeps the old numbers exactly.
+    """
+
+    def test_the_owners_stop_is_the_stop(self):
+        plan = {"id": "A", "kind": "reject", "level": 3695.0,
+                "direction": "short", "stop": 3714.0,
+                "targets": [3681.62, 3668.37]}
+        p = bot._plan_sized(plan, 3695.0)
+        self.assertAlmostEqual(p["stop"], 3714.0)
+        self.assertAlmostEqual(p["risk_pts"], 19.0)
+        self.assertAlmostEqual(p["risk_usd"], 19.0 * bot.POINT_VALUE)
+
+    def test_a_wide_stop_is_not_clamped_into_the_window(self):
+        """The whole reason this exists: 19 points is outside $8-12, and it
+        must stay 19 rather than be quietly shrunk to the window."""
+        plan = {"id": "A", "kind": "reject", "level": 3695.0,
+                "direction": "short", "stop": 3714.0, "targets": []}
+        p = bot._plan_sized(plan, 3695.0)
+        self.assertGreater(p["risk_pts"], bot.STOP_MAX_USD / bot.POINT_VALUE)
+
+    def test_a_plan_without_a_stop_is_unchanged(self):
+        """Every scenario written before this feature must price exactly as it
+        always did -- same entry, same 9-point stop, same 2.2R target."""
+        plan = {"id": "x", "kind": "break", "level": 3681.62,
+                "direction": "short", "targets": []}
+        p = bot._plan_sized(plan, 3681.62)
+        ref = bot._sized(3681.62, "short", 3681.62)
+        self.assertEqual(p, ref)
+
+    def test_a_stop_on_the_wrong_side_falls_back_to_the_window(self):
+        """A short whose stop sits BELOW the entry is not a stop -- it is a
+        typo. Refusing it and sizing normally is the only safe answer."""
+        plan = {"id": "bad", "kind": "break", "level": 3681.62,
+                "direction": "short", "stop": 3670.0, "targets": []}
+        p = bot._plan_sized(plan, 3681.62)
+        self.assertGreater(p["stop"], 3681.62)
+        self.assertAlmostEqual(p["risk_pts"],
+                               bot.STOP_PICK_USD / bot.POINT_VALUE)
+
+    def test_the_target_is_the_plans_own_first_rung(self):
+        """The owner's ladder is the exit, not a rescale of it."""
+        plan = {"id": "A", "kind": "reject", "level": 3695.0,
+                "direction": "short", "stop": 3714.0,
+                "targets": [3681.62, 3668.37]}
+        p = bot._plan_sized(plan, 3695.0)
+        self.assertAlmostEqual(p["target"], 3681.62)
+
+    def test_a_pinned_stop_survives_the_seed_parse(self):
+        """The stop reaches the bot through DESK_PLANS, a JSON string. If the
+        parser drops it, the card quotes a 9-point stop and the whole change is
+        invisible."""
+        got = bot._parse_plans('[{"id":"A","kind":"reject","level":3695.0,'
+                               '"direction":"short","stop":3714.0}]')
+        self.assertEqual(len(got), 1)
+        self.assertAlmostEqual(got[0]["stop"], 3714.0)
+
+    def test_a_plan_without_a_stop_has_no_stop_key(self):
+        """Absent must stay absent: a `None` would read as a pinned stop and
+        break the fallback to the desk's own sizing."""
+        got = bot._parse_plans('[{"id":"B","kind":"break","level":3681.62,'
+                               '"direction":"short"}]')
+        self.assertNotIn("stop", got[0])
+
+    def test_the_listing_shows_the_pinned_stop(self):
+        """An armed plan the owner cannot audit is one he cannot trust."""
+        plan = {"id": "A", "kind": "reject", "level": 3695.0,
+                "direction": "short", "stop": 3714.0,
+                "targets": [3681.62], "label": "بيع الارتداد",
+                "conf": "", "size": "", "why": ""}
+        with unittest.mock.patch.object(bot, "PLANS", (plan,)), \
+             unittest.mock.patch.object(bot, "plan_statuses",
+                                        return_value=[]):
+            card = bot.plans_listing()
+        self.assertIn(bot.num(3714.0), card)
+
+
 class AlertsMasterSwitchTest(_DbCase):
     """One switch must stop EVERY unprompted message.
 
@@ -7248,6 +7332,17 @@ class PlanRefreshTest(unittest.TestCase):
         bot.refresh_plans(self.m, spent={"p1"})
         bot.PLANS = bot.load_plans()
         self.assertEqual(bot.PLANS[0]["refreshed_from"], 3800.0)
+
+    def test_a_pinned_stop_travels_with_the_level(self):
+        """A stop is a DISTANCE from the owner's level, so a refresh must move
+        it too. Left behind, a short re-pointed DOWN would keep a stop that is
+        now on the losing side of the entry -- a scenario that can only lose."""
+        self._plan(stop=3810.0)            # 10 points above a long's 3800
+        bot.refresh_plans(self.m, spent={"p1"})
+        p = bot.PLANS[0]
+        self.assertNotEqual(p["level"], 3800.0, "the fixture did not move")
+        self.assertAlmostEqual(p["stop"] - p["level"], 10.0,
+                               msg="the stop drifted off its own structure")
 
     def test_a_repointed_plan_is_not_left_disarmed(self):
         """The failure this guards: the old level's latch stays set, the new

@@ -442,6 +442,12 @@ def _parse_plans(spec: str) -> tuple[dict, ...]:
             "conf": str(p.get("conf") or "").strip(),
             "size": str(p.get("size") or "").strip(),
             "why": str(p.get("why") or "").strip(),
+            # An explicit stop is the OWNER's structure, not a price the desk
+            # picked: a scenario whose thesis dies at 3,714 must stop at 3,714
+            # even though the desk's $8-12 window would clamp it to 9 points.
+            # Absent (the normal case) the window still decides.
+            **({"stop": float(p["stop"])}
+               if p.get("stop") is not None else {}),
             # Provenance survives a reload: a level the desk moved on its own
             # must still say so after a restart, or the owner finds a number he
             # never wrote with nothing to explain it.
@@ -10059,6 +10065,37 @@ def plans_watch(seen: dict) -> dict | None:
     return None
 
 
+def _plan_sized(plan: dict, close: float) -> dict:
+    """Price a fired plan, honouring a stop the owner pinned to his own thesis.
+
+    A plan may carry `stop`. When it does, that price IS the stop: the scenario
+    is only valid while the structure it bet on holds, so clamping it into the
+    desk's $8-12 window would hand back a stop the thesis never named. Risk,
+    target and R:R are then derived from the real distance, and the target is
+    the plan's own first rung when it has one -- the owner's ladder, not the
+    engine's default.
+
+    Without `stop` this is exactly `_sized`, so every plan written before this
+    existed keeps the numbers it always had.
+    """
+    stop = plan.get("stop")
+    if stop is None:
+        return _sized(close, plan["direction"], plan["level"])
+    d = 1 if plan["direction"] == "long" else -1
+    stop = float(stop)
+    if (close - stop) * d <= 0:
+        return _sized(close, plan["direction"], plan["level"])
+    risk_pts = abs(close - stop) / POINT_VALUE
+    risk_usd = risk_pts * POINT_VALUE
+    rungs = _plan_rungs(plan, {"direction": plan["direction"], "entry": close}, {})
+    tgt = rungs[0] if rungs else close + d * risk_pts * POINT_VALUE * TARGET_RR
+    gain_usd = abs(tgt - close)
+    return {"direction": plan["direction"], "entry": close, "stop": stop,
+            "target": tgt, "rr": gain_usd / risk_usd if risk_usd else 0.0,
+            "risk_usd": risk_usd, "risk_pts": risk_pts,
+            "gain_usd": gain_usd, "stop_from_level": True}
+
+
 def _take_plan(tg: Telegram, allow: set[str], fired: dict) -> None:
     """Act on a triggered armed plan: alert the owner, or take the trade.
 
@@ -10079,7 +10116,7 @@ def _take_plan(tg: Telegram, allow: set[str], fired: dict) -> None:
     """
     plan = fired["plan"]
     close = float(fired["bar"]["close"])
-    p = _sized(close, plan["direction"], plan["level"])
+    p = _plan_sized(plan, close)
     p["up"], p["dn"] = 0, 0
     p["strong"] = False
     p["r15"] = None
@@ -10215,6 +10252,11 @@ def refresh_plans(m: dict | None = None,
                 and float(s["suggest"]) != float(p["level"])):
             old = p["level"]
             p["level"] = float(s["suggest"])
+            # A stop the owner pinned is a DISTANCE from his level, so it
+            # travels with it. Leaving it behind would hand him a stop on the
+            # wrong side of the new entry -- a scenario that can only lose.
+            if p.get("stop") is not None:
+                p["stop"] = float(p["stop"]) + (p["level"] - old)
             p["refreshed_from"] = old
             p["refreshed_at"] = _utcnow()
             moved.append({"id": pid, "label": p.get("label") or "",
@@ -10274,6 +10316,8 @@ def plans_listing() -> str:
                          f"السعر تجاوزه فحوّلتها.")
         if p["targets"]:
             lines.append("   🎯 " + " → ".join(num(t) for t in p["targets"]))
+        if p.get("stop") is not None:
+            lines.append(f"   🛑 الوقف <b>{num(p['stop'])}</b>")
         bits = []
         if p["conf"]:
             bits.append(f"الثقة {p['conf']}")
