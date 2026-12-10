@@ -9986,6 +9986,34 @@ def _plan_blocked_card(plan: dict, why: str, t=None) -> str:
             "سكّر المفتوحة أول.</i>")
 
 
+def _plan_entry_spent(plan: dict, close: float) -> bool:
+    """Did the move this plan waited for already run away from its level?
+
+    A break is entered at the close that proves it -- a point or two past the
+    level. When that close is a whole stop-distance past, the break did not
+    happen on THIS bar: price crossed hours ago and the desk is only now
+    looking at it, so the entry it would quote is history. The owner's own
+    stop then reads as several times the risk he wrote (a pinned $12 stop
+    became $43 in the case that found this), which is the one thing a pinned
+    stop must never do.
+
+    Only breaks need this. A `reject` requires a wick past the level AND a
+    close back on the origin side, so a level the market left behind stops
+    satisfying it on its own -- the guard checks the kind and says no.
+    """
+    if plan.get("kind") != "break":
+        return False
+    lvl = float(plan["level"])
+    d = 1 if plan["direction"] == "long" else -1
+    past = (float(close) - lvl) * d
+    if past <= 0:
+        return False
+    stop = plan.get("stop")
+    risk = (abs(float(stop) - lvl) if stop is not None
+            else STOP_PICK_USD / POINT_VALUE)
+    return past > max(risk, PLAN_EPS_PTS)
+
+
 def plans_watch(seen: dict) -> dict | None:
     """Speak when one of the owner's ARMED PLANS actually triggers.
 
@@ -9999,9 +10027,11 @@ def plans_watch(seen: dict) -> dict | None:
     `reject`: a bar WICKED past the level and CLOSED back on the origin side.
 
     One-shot per plan, per approach: the latch is cleared once price returns to
-    the origin side, so a level re-tested later speaks again -- and a restart
-    never replays a trigger that happened before boot (first look seeds the
-    latch, it does not fire).
+    the origin side, so a level re-tested later speaks again. A restart does
+    NOT replay an old break: `_plan_entry_spent` refuses a break whose close is
+    already a full stop past the level, and latches it. Only the LAST CLOSED
+    bar is read, so a break that happened while the desk was down looks exactly
+    like a fresh one -- the price tells them apart, not the clock.
 
     Returns the fired plan with the bar that proved it, or None. The CALLER
     decides whether to take the trade: detection and execution are separate so
@@ -10056,6 +10086,13 @@ def plans_watch(seen: dict) -> dict | None:
         if not through:
             if back:
                 fired.pop(key, None)     # price left the level: re-arm
+            continue
+        if plan["kind"] == "break" and _plan_entry_spent(plan, close):
+            # The break happened on an older bar and price kept going. Latch it
+            # so this approach never speaks, but do NOT quote an entry the
+            # market already left: a stale fill inflates the owner's pinned
+            # stop to several times the risk he wrote.
+            fired[key] = True
             continue
         if fired.get(key):
             continue                     # already spoken for this approach

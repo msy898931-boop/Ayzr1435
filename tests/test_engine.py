@@ -5684,6 +5684,94 @@ class PlanOwnStopTest(unittest.TestCase):
         self.assertIn(bot.num(3714.0), card)
 
 
+class PlanStaleEntryTest(unittest.TestCase):
+    """A break is entered where it broke, never where price has since gone.
+
+    The bug this pins: `plans_watch` reads the LAST CLOSED bar, so a break that
+    happened hours ago still looks like a fresh one. The entry it quotes is then
+    the current close -- far past the level -- and the owner's pinned stop is
+    measured from there, so a $12 risk became $43 in the case that found this.
+    A pinned stop that silently multiplies is worse than no stop at all.
+    """
+
+    @staticmethod
+    def _plan(**kw):
+        base = {"id": "B", "kind": "break", "level": 3671.12,
+                "direction": "short", "stop": 3683.0,
+                "targets": [3661.25, 3646.91]}
+        base.update(kw)
+        return base
+
+    def _watch(self, bars, live, plan=None):
+        with unittest.mock.patch.object(bot, "PLANS", (plan or self._plan(),)), \
+             unittest.mock.patch.object(bot, "read_market",
+                                        return_value={"live": live, "q": {}}), \
+             unittest.mock.patch.object(bot, "market_open",
+                                        return_value=True), \
+             unittest.mock.patch.object(bot, "bars", return_value=bars), \
+             unittest.mock.patch.object(bot, "closed", return_value=bars), \
+             unittest.mock.patch.object(
+                 bot, "_vol_verdict",
+                 return_value={"ok": True, "vol": 1, "mult": 1,
+                               "median": 1}):
+            return bot.plans_watch({})
+
+    def _bar(self, close, low=None, high=None):
+        return {"open": close, "high": high or close + 1,
+                "low": low or close - 1, "close": close}
+
+    def test_a_fresh_break_is_still_taken(self):
+        """The guard must not silence the event it exists to protect: a close
+        just past the level is the break, and it must speak."""
+        bars = [self._bar(3690), self._bar(3680), self._bar(3667.0)]
+        got = self._watch(bars, 3667.0)
+        self.assertIsNotNone(got, "a genuine break was suppressed")
+        self.assertEqual(got["plan"]["id"], "B")
+
+    def test_a_break_the_market_already_ran_from_is_not_quoted(self):
+        """This is the defect: the last closed bar is 31 points past a level
+        whose own stop is 12 points wide. Entering here triples the risk."""
+        bars = [self._bar(3670), self._bar(3648), self._bar(3640.0)]
+        self.assertIsNone(self._watch(bars, 3640.0),
+                          "a stale entry was quoted as a fresh break")
+
+    def test_the_stale_break_is_latched_not_replayed(self):
+        """Silence alone is not enough: if the latch stays open, every later
+        tick re-tests it and the plan speaks the moment price ticks back."""
+        bars = [self._bar(3670), self._bar(3648), self._bar(3640.0)]
+        seen: dict = {}
+        with unittest.mock.patch.object(bot, "PLANS", (self._plan(),)), \
+             unittest.mock.patch.object(bot, "read_market",
+                                        return_value={"live": 3640.0, "q": {}}), \
+             unittest.mock.patch.object(bot, "market_open",
+                                        return_value=True), \
+             unittest.mock.patch.object(bot, "bars", return_value=bars), \
+             unittest.mock.patch.object(bot, "closed", return_value=bars):
+            self.assertIsNone(bot.plans_watch(seen))
+            self.assertTrue(seen["plans"]["B"], "the stale approach was not latched")
+            self.assertIsNone(bot.plans_watch(seen), "the stale break replayed")
+
+    def test_the_guard_measures_against_the_pinned_stop(self):
+        """The threshold is the owner's own risk, not a fixed number: a wide
+        stop tolerates a wider close before the entry counts as history."""
+        narrow = self._plan(stop=3673.0)            # 2 points wide
+        wide = self._plan(stop=3700.0)              # 29 points wide
+        close = 3660.0                             # 11 points past the level
+        self.assertTrue(bot._plan_entry_spent(narrow, close))
+        self.assertFalse(bot._plan_entry_spent(wide, close))
+
+    def test_a_reject_is_never_treated_as_spent(self):
+        """A reject needs a close BACK on the origin side, so it cannot quote
+        a stale fill -- the guard must not touch it."""
+        reject = self._plan(kind="reject")
+        self.assertFalse(bot._plan_entry_spent(reject, 3600.0))
+
+    def test_a_short_above_its_level_is_not_spent(self):
+        """The plan has not triggered at all: `past` is negative, and calling
+        that 'spent' would latch a plan that never fired."""
+        self.assertFalse(bot._plan_entry_spent(self._plan(), 3680.0))
+
+
 class AlertsMasterSwitchTest(_DbCase):
     """One switch must stop EVERY unprompted message.
 
