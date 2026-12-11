@@ -1,3 +1,27 @@
+## MarketDesk — a plan refresh must not destroy the plan (2026-11-17)
+
+- ⭐ **A plan's targets are PRICES that MEAN DISTANCES from the level.** Moving B
+  from 3,671.12 to 3,645.45 moved the level and the pinned stop but not the
+  targets, so two of three rungs ended up behind the entry, `_plan_rungs`
+  dropped them, and the ladder collapsed to one rung at **1.13R** under the
+  desk's 1.5R floor. The code comment claimed the targets "carry across
+  untouched" -- they do not.
+- Shifting targets by the same delta is NOT the fix (it invents prices he never
+  named). `_ladder_survives()` refuses a move that leaves no rung ahead or drops
+  the best one under `MIN_RR`; the plan stays put and reports as stale.
+  ⚠️ It must PASS plans with no targets -- the first cut returned False and
+  blocked four existing refresh tests.
+- `_retitle()` rewrites the price in the label (B kept naming 3,671.12 while
+  watching 3,645.45). `_plan_taken_by()` refuses a move onto a level another
+  plan bets the other way on (B short vs C long, 1.46 pts apart); tolerance is
+  `PLAN_EPS_PTS`, not 1.0. `_entry_drift()` explains a fill that drifted past
+  the pinned stop ($24 shown against $12 written).
+- ⭐ **Fixing live plan data needs suspend → re-pin → resume.** The running bot
+  holds the bad plan in memory and re-uploads it. `restore_journal` restores
+  `plans` from the pin only when no local file exists (Render has no disk).
+- 🔑 The working Render key is `RENDER_API_KEY_NEW`; `Render_api_key` 404s and
+  `Render_api_key2` 401s on the same service.
+
 ## Install + trade push notifications — shipped (2026-12-05)
 
 - ⭐ **Chrome grades the page the owner LANDS on.** Install failed because the
