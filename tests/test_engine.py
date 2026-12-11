@@ -5787,6 +5787,95 @@ class PlanStaleEntryTest(unittest.TestCase):
         self.assertFalse(bot._plan_entry_spent(unpinned, 3600.0))
 
 
+class PlanRefreshIntegrityTest(unittest.TestCase):
+    """A re-pointed scenario must stay ONE honest scenario.
+
+    `refresh_plans` moves a spent plan onto the nearest live level. Two things
+    can go wrong at that moment, and both were seen live on 2026-12-11: the
+    label kept naming the old price (the card would tell the owner to sell
+    3,671.12 while watching 3,645.45), and the new level was the support a
+    reject-long was already waiting to buy -- a sell and a buy at the same
+    number.
+    """
+
+    def test_the_label_follows_the_level(self):
+        self.assertEqual(
+            bot._retitle("بيع كسر قاع اليوم 3,671.12 بإغلاق", 3671.12, 3645.45),
+            "بيع كسر قاع اليوم 3,645.45 بإغلاق")
+
+    def test_another_price_in_the_label_is_his_and_is_kept(self):
+        """Only the price that WAS the level is rewritten. A target he wrote
+        into the label must survive the move untouched."""
+        out = bot._retitle("كسر 3,671.12 نحو هدف 3,646.91", 3671.12, 3645.45)
+        self.assertIn("3,645.45", out)
+        self.assertIn("3,646.91", out)
+
+    def test_a_label_without_a_price_is_untouched(self):
+        self.assertEqual(bot._retitle("بيع كسر القاع", 3671.12, 3645.45),
+                         "بيع كسر القاع")
+
+    def test_a_level_held_by_the_opposite_side_blocks_the_move(self):
+        """B (short) must not land on C's support while C buys it."""
+        short = {"id": "B", "direction": "short", "level": 3671.12}
+        long_ = {"id": "C", "direction": "long", "level": 3646.91}
+        self.assertIsNotNone(bot._plan_taken_by(short, [short, long_], 3645.45))
+
+    def test_a_level_far_from_the_other_side_is_free(self):
+        short = {"id": "B", "direction": "short", "level": 3671.12}
+        long_ = {"id": "C", "direction": "long", "level": 3646.91}
+        self.assertIsNone(bot._plan_taken_by(short, [short, long_], 3620.0))
+
+    def test_the_same_side_never_blocks(self):
+        """Two shorts at one level are redundant, not contradictory -- the
+        desk already has rules for that and this is not one of them."""
+        a = {"id": "A", "direction": "short", "level": 3695.0}
+        b = {"id": "B", "direction": "short", "level": 3671.12}
+        self.assertIsNone(bot._plan_taken_by(b, [a, b], 3695.0))
+
+
+class PlanLadderSurvivalTest(unittest.TestCase):
+    """A refresh that destroys the owner's ladder is not a refresh.
+
+    His targets are prices, but they MEAN distances from the level he wrote
+    them against. Moving B from 3,671.12 to 3,645.45 left 3,661.25 and 3,646.91
+    behind the entry, so `_plan_rungs` dropped them and the ladder collapsed
+    from three rungs to one at 1.13R -- under the desk's own 1.5R floor. The
+    bot would have replaced his scenario with a worse one and said it "carried
+    the targets across untouched".
+    """
+
+    @staticmethod
+    def _b():
+        return {"id": "B", "kind": "break", "direction": "short",
+                "level": 3671.12, "stop": 3683.0,
+                "targets": [3661.25, 3646.91, 3632.0]}
+
+    def test_the_real_move_would_have_killed_the_ladder(self):
+        """The exact numbers from the live case, pinned so it cannot return."""
+        self.assertFalse(bot._ladder_survives(self._b(), 3645.45))
+
+    def test_a_small_move_keeps_every_rung(self):
+        """Two points down: all three targets are still ahead of the entry."""
+        self.assertTrue(bot._ladder_survives(self._b(), 3669.0))
+
+    def test_a_plan_with_no_targets_is_never_moved_for_this_reason(self):
+        """Nothing to destroy: the engine's own target applies, so the ladder
+        check must not block a plan that never had one."""
+        bare = {k: v for k, v in self._b().items() if k != "targets"}
+        self.assertTrue(bot._ladder_survives(bare, 3645.45))
+
+    def test_a_move_that_leaves_one_rung_under_the_rr_floor_is_refused(self):
+        """The floor is the desk's, not a taste: a single rung at 1.13R is a
+        trade the desk itself would not state."""
+        # 1 point of risk, one target 1.2 points ahead -> 1.2R < MIN_RR
+        # At 100 the single target is 2.5R; at 99.5 the stop is 1.5 away and
+        # the target only 2.0, so the same rung drops to 1.33R.
+        plan = {"id": "X", "direction": "short", "level": 100.0,
+                "stop": 101.0, "targets": [97.5]}
+        self.assertTrue(bot._ladder_survives(plan, 100.0))
+        self.assertFalse(bot._ladder_survives(plan, 99.5))
+
+
 class AlertsMasterSwitchTest(_DbCase):
     """One switch must stop EVERY unprompted message.
 

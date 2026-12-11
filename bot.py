@@ -10247,6 +10247,88 @@ def plan_statuses(m: dict | None = None) -> list[dict]:
     return out
 
 
+def _retitle(label: str, old: float, new: float) -> str:
+    """Rewrite the price a plan's label names, so the title cannot lie.
+
+    The owner writes his labels with the level in them ("كسر قاع اليوم
+    3,671.12 بإغلاق"). When `refresh_plans` moves the level, that price becomes
+    a description of a scenario that no longer exists -- the card would name
+    3,671.12 while watching 3,645.45, and he would place the order the title
+    told him to. Only a price matching the OLD level is replaced: any other
+    number in the label (a target, a second level) is his and is left alone.
+    """
+    if not label:
+        return label
+    for form in (f"{old:,.2f}", f"{old:.2f}", f"{old:,.1f}", f"{old:.0f}"):
+        if form in label:
+            return label.replace(form, f"{new:,.2f}")
+    return label
+
+
+def _plan_taken_by(plan: dict, others: list[dict], level: float,
+                   eps: float | None = None) -> dict | None:
+    """Is another plan already betting the OTHER way at this price?
+
+    A break that refreshes onto the support a reject-long is waiting to buy
+    turns one desk into two opposing orders at the same number: price falls,
+    and the owner is told to sell AND buy within a point of each other. Neither
+    is wrong on its own -- the desk has simply run out of distinct scenarios,
+    and the honest move is to leave the plan where it is rather than manufacture
+    a conflict.
+
+    The tolerance is `PLAN_EPS_PTS`, the same few points that separate "closed
+    through the level" from "closed at it". Live case that found this: B at
+    3,645.45 against C at 3,646.91 -- 1.46 points, well inside it.
+    """
+    eps = PLAN_EPS_PTS if eps is None else eps
+    for o in others:
+        if o["id"] == plan["id"]:
+            continue
+        if o["direction"] == plan["direction"]:
+            continue
+        if abs(float(o["level"]) - float(level)) <= eps:
+            return o
+    return None
+
+
+def _ladder_survives(plan: dict, level: float) -> bool:
+    """Would the owner's own ladder still make sense from this new level?
+
+    A plan's targets are prices, but they mean DISTANCES from the level he
+    wrote them against: "break 3,671.12, out at 3,661.25 / 3,646.91 / 3,632.00".
+    Move the level to 3,645.45 and two of those rungs are suddenly BEHIND the
+    entry -- the ladder he built is gone, and `_plan_rungs` silently drops them,
+    leaving one rung at 1.13R against a desk floor of 1.5R.
+
+    Shifting the targets by the same delta is not a fix either: it invents
+    prices he never named. A scenario whose ladder the move destroys is not a
+    scenario any more, and the honest answer is to say so rather than re-point
+    it into something he did not write.
+    """
+    d = 1 if plan["direction"] == "long" else -1
+    targets = [t for t in (plan.get("targets") or []) if t is not None]
+    if not targets:
+        return True      # nothing to destroy: the engine's target applies
+    ahead = []
+    for t in targets:
+        try:
+            t = float(t)
+        except (TypeError, ValueError):
+            continue
+        if (t - level) * d > 0:
+            ahead.append(t)
+    if not ahead:
+        return False
+    stop = plan.get("stop")
+    if stop is None:
+        return True
+    risk = abs(float(stop) - level)
+    if risk <= 0:
+        return False
+    best = max(abs(t - level) for t in ahead)
+    return best / risk >= MIN_RR
+
+
 def refresh_plans(m: dict | None = None,
                   spent: set[str] | None = None,
                   skip: set[str] | None = None) -> list[dict]:
@@ -10287,8 +10369,23 @@ def refresh_plans(m: dict | None = None,
         if (s["state"] == "fired" and s["suggest"] is not None
                 and pid in spent and pid not in skip
                 and float(s["suggest"]) != float(p["level"])):
+            if _plan_taken_by(p, [x["plan"] for x in sts], s["suggest"]):
+                # The nearest level belongs to a scenario betting the other
+                # way. Moving here would hand the owner a buy and a sell at the
+                # same price; leave this one where he put it.
+                new_plans.append(p)
+                continue
+            if not _ladder_survives(p, float(s["suggest"])):
+                # His targets are distances from the level he wrote. At the new
+                # level his ladder would collapse to a single rung below the
+                # desk's own R:R floor, so the move would quietly replace his
+                # scenario with a worse one. Leave it and let `_plan_status`
+                # report it as stale -- that is the truth.
+                new_plans.append(p)
+                continue
             old = p["level"]
             p["level"] = float(s["suggest"])
+            p["label"] = _retitle(p.get("label") or "", old, p["level"])
             # A stop the owner pinned is a DISTANCE from his level, so it
             # travels with it. Leaving it behind would hand him a stop on the
             # wrong side of the new entry -- a scenario that can only lose.
