@@ -9987,30 +9987,30 @@ def _plan_blocked_card(plan: dict, why: str, t=None) -> str:
 
 
 def _plan_entry_spent(plan: dict, close: float) -> bool:
-    """Did the move this plan waited for already run away from its level?
+    """Would quoting this close as the entry break the owner's pinned stop?
 
-    A break is entered at the close that proves it -- a point or two past the
-    level. When that close is a whole stop-distance past, the break did not
-    happen on THIS bar: price crossed hours ago and the desk is only now
-    looking at it, so the entry it would quote is history. The owner's own
-    stop then reads as several times the risk he wrote (a pinned $12 stop
-    became $43 in the case that found this), which is the one thing a pinned
-    stop must never do.
+    Only a plan with a pinned `stop` can be harmed this way. `_sized` re-derives
+    the stop from the entry and clamps the risk into the $8-12 window, so a
+    stale break on an ordinary plan is a mediocre signal at a normal size. A
+    PINNED stop is an absolute price: the further the quoted entry travels from
+    the level, the larger the risk grows without the owner changing anything. A
+    $12 stop read as $43 in the case that found this -- a 3.6x silent
+    multiplication of the one number he chose.
 
-    Only breaks need this. A `reject` requires a wick past the level AND a
-    close back on the origin side, so a level the market left behind stops
-    satisfying it on its own -- the guard checks the kind and says no.
+    So the guard fires only when a pinned stop exists AND the close is already
+    a full stop-distance past its level: at that point the "break" being read is
+    not the bar that broke, it is the market long after. Rejects are untouched
+    -- a reject needs a close back on the origin side, which a level the market
+    left behind stops satisfying on its own.
     """
-    if plan.get("kind") != "break":
+    if plan.get("kind") != "break" or plan.get("stop") is None:
         return False
     lvl = float(plan["level"])
     d = 1 if plan["direction"] == "long" else -1
     past = (float(close) - lvl) * d
     if past <= 0:
         return False
-    stop = plan.get("stop")
-    risk = (abs(float(stop) - lvl) if stop is not None
-            else STOP_PICK_USD / POINT_VALUE)
+    risk = abs(float(plan["stop"]) - lvl)
     return past > max(risk, PLAN_EPS_PTS)
 
 
@@ -10087,7 +10087,7 @@ def plans_watch(seen: dict) -> dict | None:
             if back:
                 fired.pop(key, None)     # price left the level: re-arm
             continue
-        if plan["kind"] == "break" and _plan_entry_spent(plan, close):
+        if _plan_entry_spent(plan, close):
             # The break happened on an older bar and price kept going. Latch it
             # so this approach never speaks, but do NOT quote an entry the
             # market already left: a stale fill inflates the owner's pinned

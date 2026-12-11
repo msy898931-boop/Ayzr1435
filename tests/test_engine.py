@@ -5771,6 +5771,21 @@ class PlanStaleEntryTest(unittest.TestCase):
         that 'spent' would latch a plan that never fired."""
         self.assertFalse(bot._plan_entry_spent(self._plan(), 3680.0))
 
+    def test_the_bar_before_already_past_the_level_means_no_break_here(self):
+        """The tape crossed earlier; this bar merely stayed across. Quoting its
+        close as the break would enter a move that is already 8 points old."""
+        plan = self._plan()                       # short at 3671.12, pinned stop
+        # Neither close is a full risk past, so only the distance catches it.
+        self.assertFalse(bot._plan_entry_spent(plan, 3669.0))
+
+    def test_an_unpinned_plan_is_left_alone(self):
+        """`_sized` re-derives the stop from the entry and clamps risk into the
+        $8-12 window, so a stale break there cannot multiply anything. The
+        guard must not silence plans that were working fine before it."""
+        unpinned = self._plan()
+        unpinned.pop("stop")
+        self.assertFalse(bot._plan_entry_spent(unpinned, 3600.0))
+
 
 class AlertsMasterSwitchTest(_DbCase):
     """One switch must stop EVERY unprompted message.
