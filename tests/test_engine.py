@@ -7563,3 +7563,44 @@ class PlanRefreshTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class EntryDriftWarningTest(unittest.TestCase):
+    """A card that shows a bigger risk than he wrote must say why.
+
+    A pinned stop is an absolute price. If the break's close sits past the
+    level, the fill -- not the stop -- moved, and the dollar risk grows with it.
+    The card showed $17 against a written $12 with no explanation, which reads
+    as the bot mispricing his scenario rather than the market filling late.
+    """
+
+    @staticmethod
+    def _p(**kw):
+        base = {"id": "B", "kind": "break", "direction": "short",
+                "level": 3671.12, "stop": 3683.0, "targets": [3661.25]}
+        base.update(kw)
+        return base
+
+    def test_a_drifted_fill_is_explained(self):
+        p = bot._plan_sized(self._p(), 3666.35)
+        note = bot._entry_drift(self._p(), p)
+        self.assertIn("$17", note)
+        self.assertIn("$12", note)
+        self.assertIn("4.8", note)          # 3671.12 - 3666.35
+
+    def test_a_fill_at_the_level_says_nothing(self):
+        """Entered exactly at the level: the risk is the one he wrote."""
+        p = bot._plan_sized(self._p(), 3671.12)
+        self.assertEqual(bot._entry_drift(self._p(), p), "")
+
+    def test_a_one_point_drift_is_already_worth_saying(self):
+        """The threshold is half a dollar, not a point: he pinned $12, and $13
+        is not $12. Rounding it away is how the number stops meaning anything."""
+        p = bot._plan_sized(self._p(), 3670.0)
+        self.assertIn("$13", bot._entry_drift(self._p(), p))
+
+    def test_an_unpinned_plan_is_never_explained(self):
+        """`_sized` clamps the risk, so there is nothing to explain."""
+        bare = {k: v for k, v in self._p().items() if k != "stop"}
+        p = bot._plan_sized(bare, 3640.0)
+        self.assertEqual(bot._entry_drift(bare, p), "")

@@ -9916,6 +9916,29 @@ def _plan_open_card(plan: dict, p: dict, row, vol: dict | None = None) -> str:
     return "\n".join(lines)
 
 
+def _entry_drift(plan: dict, p: dict) -> str:
+    """Say it out loud when the fill drifted past the risk the owner wrote.
+
+    A break is entered at the close that proves it. If that close sits well past
+    the level, the pinned stop -- an absolute price -- is further away than he
+    planned, and the card would show a bigger dollar risk than he accepted with
+    no explanation. He needs to know it is the FILL that moved, not the stop, so
+    he can decide whether the trade is still worth taking. Silence here is how a
+    $12 scenario quietly becomes a $17 one.
+    """
+    stop = plan.get("stop")
+    if stop is None:
+        return ""
+    d = 1 if plan["direction"] == "long" else -1
+    written = abs(float(stop) - float(plan["level"])) * POINT_VALUE
+    actual = float(p.get("risk_usd") or 0)
+    if actual <= written + 0.5:
+        return ""
+    drift = (float(p["entry"]) - float(plan["level"])) * d
+    return (f"الدخول تأخّر {abs(drift):.1f} نقطة عن مستواك، فالخطر صار "
+            f"${actual:.0f} بدل ${written:.0f} اللي كتبته.")
+
+
 def _plan_alert_card(plan: dict, p: dict, fired: dict, vol: dict | None = None) -> str:
     """The card for a scenario that TRIGGERED under alert-only mode.
 
@@ -9947,6 +9970,9 @@ def _plan_alert_card(plan: dict, p: dict, fired: dict, vol: dict | None = None) 
         (f"  الوقف: <b>{num(p['stop'])}</b> "
          f"({p['risk_pts']:.0f} نقطة · −${p['risk_usd']:.0f})"),
     ]
+    drift = _entry_drift(plan, p)
+    if drift:
+        lines.append(f"  ⚠️ {drift}")
     if rungs:
         lines.append("  🎯 الأهداف:")
         for i, t in enumerate(rungs, 1):
