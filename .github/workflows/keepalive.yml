@@ -18,6 +18,11 @@ name: keep-alive
 # cron-job.org) -- it also alerts you when the service is down, which a ping
 # from inside can never do.
 on:
+  # Every 5 minutes, NOT 10: Render's free tier spins down after 15 minutes of
+  # idle, and GitHub's scheduler can be delayed several minutes under load. At
+  # 5 minutes two missed runs still leave the service inside the window; at 10
+  # a single delay is enough to let it sleep -- and a sleeping bot watches no
+  # candles at all, which would quietly defeat the live watch.
   schedule:
     - cron: "*/5 * * * *"
   workflow_dispatch:
