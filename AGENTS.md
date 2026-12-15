@@ -42,7 +42,7 @@ The checks that exist, and that must stay green:
 python3 -m unittest discover -s tests    # 288 tests, offline, no network
 python3 -m py_compile bot.py             # syntax
 python3 bot.py --selftest                # token, quote, every frame, every card (needs network)
-python3 -m ruff check bot.py             # baseline: 41 findings, no new ones
+python3 -m ruff check bot.py             # baseline: 44 findings, no new ones
 python3 -m mypy bot.py                   # baseline: 3 findings, no new ones
 ```
 

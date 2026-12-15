@@ -1827,3 +1827,26 @@ Detail for all of these lives in `MARKETDESK.md`; the daily log is `2026-11-02.m
   hand-written lists** — a new card/action is invisible to both until added.
 - ⚠ **Measure the ruff baseline, don't trust the recorded number** (44 on
   current ruff, not the 16 in AGENTS.md). Suite is **614**, not 42.
+
+## Auto scenarios re-enabled + four defects (2026-11-17, late)
+
+- ⭐ **The owner reversed the deletion.** `AUTO_PLANS` default is `"1"` again
+  ("خلي السيناريوهات ... تلقائي للتحديث حسب السوق"). `DESK_AUTO_PLANS=0` stops
+  it without a code change. Deployed `aad4c67`, live shows A/B/C + 3 auto.
+- ⭐ **Protect his ZONE, not his number.** The generator's `taken` check used
+  `PLAN_EPS_PTS` (3 pts), so it armed a reject-SHORT 4.5 pts from his own — the
+  same trade twice. Separation is now `max(PLAN_EPS_PTS, tol, atr15)`, the 15m
+  candle, matching the rule used against the desk's own rows.
+- ⭐ **"Refresh each cycle" ≠ "speak each cycle".** The book updates every
+  cycle; `_auto_plans_msg_due` floors the MESSAGE at 30 min. Splitting the two
+  is what satisfies both of his instructions at once.
+- ⭐ **A file the desk rewrites must not drive the backup stamp.**
+  `_plans_owner_stamp()` hashes only his non-auto rows, so his edits still reach
+  the pinned backup while the desk's churn stays silent. Verified live: the pin
+  moved once on boot, then held for 3+ minutes.
+- ⚠️⚠️ **`data/plans.json` is gitignored and a test run OVERWROTE it.** Only
+  `PLANS` was isolated, not `PLANS_PATH`. Recovered the real A/B/C from the
+  pinned Telegram backup (`getChat`→`pinned_message`→`getFile`, read-only).
+  Rule, now twice-learned: **a feature that writes a file needs the PATH
+  isolated in `setUpModule`, not just the module globals.**
+- **ruff baseline is 44, not 16** (AGENTS.md corrected); mypy 3. 696 tests.
