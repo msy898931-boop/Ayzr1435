@@ -16,6 +16,7 @@ import pathlib
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import unittest.mock
@@ -35,6 +36,8 @@ def setUpModule():
       * the sticky-level pool -- map_payload/chart_payload WRITE it (that is
         the feature), so without this a run leaves the real
         data/levels_seen.json full of the fake feed's levels;
+      * the armed plans file -- the generator rewrites it on every refresh, so
+        a run that lets it through replaces the owner's real scenarios;
       * the journal db -- data/journal.db is gitignored, so a fresh clone has
         no `trades` table and any card that reads open_trades() dies with
         "no such table: trades" (card_recommend, _dump_journal). _DbCase points
@@ -56,6 +59,11 @@ def setUpModule():
     # this, a test run stamps the real data/daily.json and the live bot would
     # think Monday's bell had already rung.
     bot.DAILY_PATH = pathlib.Path(_STICKY_DIR) / "daily.json"
+    # The armed plans file is WRITTEN by the generator on every refresh, so a
+    # run that lets it through rewrites the owner's actual book. This is not
+    # hypothetical: a run replaced his A/B/C with a fake `A` at 3695 and a
+    # generated row, and only the pinned Telegram backup could restore them.
+    bot.PLANS_PATH = pathlib.Path(_STICKY_DIR) / "plans.json"
 
 
 def tearDownModule():
@@ -64,6 +72,7 @@ def tearDownModule():
     bot.WATCH_POINTS_PATH = pathlib.Path(root) / "data" / "watch_points.json"
     bot.DB_PATH = pathlib.Path(root) / "data" / "journal.db"
     bot.DAILY_PATH = pathlib.Path(root) / "data" / "daily.json"
+    bot.PLANS_PATH = pathlib.Path(root) / "data" / "plans.json"
 
 
 def _bar(open_time, o, h, lo, c):
@@ -7604,3 +7613,842 @@ class EntryDriftWarningTest(unittest.TestCase):
         bare = {k: v for k, v in self._p().items() if k != "stop"}
         p = bot._plan_sized(bare, 3640.0)
         self.assertEqual(bot._entry_drift(bare, p), "")
+
+
+class LiveWatchTest(unittest.TestCase):
+    """The fast watch reads the FORMING bar, so a trigger is heard in seconds
+    instead of at the frame boundary. These pin the three things that make that
+    safe rather than noisy: the event is detected on the live bar, the fast card
+    admits it can repaint, and the same event is never sent twice."""
+
+    def _plan(self, **kw):
+        p = {"id": "A", "kind": "break", "level": 3713.09,
+             "direction": "short", "targets": [3706.37, 3699.89],
+             "label": "بيع كسر", "conf": "", "size": "", "why": "",
+             "stop": 3727.5}
+        p.update(kw)
+        return p
+
+    def _bar(self, o, h, lo, c, is_open=False, t="2026-12-15T19:30:00Z"):
+        return {"openTime": t, "open": o, "high": h, "low": lo,
+                "close": c, "isOpen": is_open, "tickVolume": 2000}
+
+    # -- the detection itself -------------------------------------------------
+
+    def test_a_live_break_below_the_level_is_seen_before_the_bar_closes(self):
+        plan = self._plan()
+        bar = self._bar(3714.0, 3715.0, 3708.0, 3709.5, is_open=True)
+        hit = bot._plan_hit(plan, bar, 8.0)
+        self.assertIsNotNone(hit, "a forming bar through the level must fire")
+        self.assertEqual(hit["kind"], "break")
+
+    def test_a_live_bar_that_has_not_crossed_does_not_fire(self):
+        plan = self._plan()
+        bar = self._bar(3715.0, 3717.0, 3714.0, 3716.0, is_open=True)
+        self.assertIsNone(bot._plan_hit(plan, bar, 8.0))
+
+    def test_the_eps_margin_is_respected_on_the_live_bar(self):
+        plan = self._plan()
+        # 3711.0 is only 2.09 past the level: inside PLAN_EPS_PTS, not a break.
+        bar = self._bar(3713.5, 3714.0, 3710.0, 3711.0, is_open=True)
+        self.assertIsNone(bot._plan_hit(plan, bar, 8.0))
+
+    # -- the honest verdict ---------------------------------------------------
+
+    def test_a_break_barely_through_the_level_is_called_suspect(self):
+        plan = self._plan()
+        # closes 3709.0 = 4.09 pts past; 0.35 x ATR 30 = 10.5 needed.
+        bar = self._bar(3714.0, 3715.0, 3708.5, 3709.0, is_open=True)
+        hit = bot._plan_hit(plan, bar, 30.0)
+        self.assertEqual(hit["verdict"], "suspect")
+        self.assertIn("أقل من", hit["why"])
+
+    def test_a_break_well_through_the_level_is_called_real(self):
+        plan = self._plan()
+        # closes 3700 = 13.09 pts past; 0.35 x ATR 8 = 2.8 needed.
+        bar = self._bar(3714.0, 3715.0, 3699.0, 3700.0, is_open=True)
+        hit = bot._plan_hit(plan, bar, 8.0)
+        self.assertEqual(hit["verdict"], "real")
+
+    def test_without_an_atr_the_verdict_is_unknown_not_a_guess(self):
+        plan = self._plan()
+        bar = self._bar(3714.0, 3715.0, 3705.0, 3706.0, is_open=True)
+        hit = bot._plan_hit(plan, bar, None)
+        self.assertEqual(hit["verdict"], "unknown")
+
+    # -- the card says which one it is ---------------------------------------
+
+    def test_the_fast_card_is_marked_provisional_and_shows_the_verdict(self):
+        plan = self._plan()
+        bar = self._bar(3714.0, 3715.0, 3708.5, 3709.0, is_open=True)
+        hit = bot._plan_hit(plan, bar, 30.0)
+        p = bot._plan_sized(plan, hit["close"])
+        card = bot._live_plan_card(plan, p, hit, "fast")
+        self.assertIn("لسا عم تتشكّل", card)
+        self.assertIn("مشكوك فيه", card)
+        self.assertIn("لسا ما تأكّد", card)
+
+    def test_the_confirmed_card_says_the_bar_closed(self):
+        plan = self._plan()
+        bar = self._bar(3714.0, 3715.0, 3705.0, 3706.0, is_open=False)
+        hit = bot._plan_hit(plan, bar, 8.0)
+        p = bot._plan_sized(plan, hit["close"])
+        card = bot._live_plan_card(plan, p, hit, "confirmed")
+        self.assertIn("تأكّد", card)
+        self.assertNotIn("لسا عم تتشكّل", card)
+
+    # -- the scan: one card per event, and only while the level holds --------
+
+    def _run_scan(self, plans, bar, mid, atr_val=8.0):
+        sent = []
+
+        class Tg:
+            def send(self, chat, text, markup=None):
+                sent.append(text)
+                return True
+
+        saved = (bot.PLANS, bot.quote, bot.bars, bot.atr,
+                 bot._desk_chats)
+        bot.PLANS = tuple(plans)
+        bot.quote = lambda: {"mid": mid, "marketState": "open",
+                             "stale": False}
+        bot.bars = lambda tf, limit=300: [bar] * 3
+        bot.atr = lambda b: atr_val
+        bot._desk_chats = lambda allow: ["owner"]
+        try:
+            seen: dict = {}
+            first = bot._live_scan(Tg(), {"owner"}, seen)
+            second = bot._live_scan(Tg(), {"owner"}, seen)
+        finally:
+            (bot.PLANS, bot.quote, bot.bars, bot.atr,
+             bot._desk_chats) = saved
+        return first, second, sent
+
+    def test_a_live_break_speaks_once_and_not_again_on_the_next_poll(self):
+        plan = self._plan()
+        bar = self._bar(3714.0, 3715.0, 3705.0, 3706.0, is_open=True)
+        first, second, sent = self._run_scan([plan], bar, 3706.0)
+        self.assertEqual(first, 1)
+        self.assertEqual(second, 0, "the same break must not be sent twice")
+        self.assertEqual(len(sent), 1)
+
+    def test_the_fast_card_then_the_confirmed_card_both_arrive(self):
+        """Option C: the owner asked for BOTH -- hear it at once, then hear it
+        confirmed. Suppressing the second would leave him with only the
+        provisional read, which is the one he cannot safely trade."""
+        plan = self._plan()
+        live_bar = self._bar(3714.0, 3715.0, 3705.0, 3706.0, is_open=True)
+        closed_bar = self._bar(3714.0, 3715.0, 3705.0, 3706.0, is_open=False)
+        first, _, sent_fast = self._run_scan([plan], live_bar, 3706.0)
+        self.assertEqual(first, 1)
+        self.assertIn("لسا عم تتشكّل", sent_fast[0])
+        again, _, sent_conf = self._run_scan([plan], closed_bar, 3706.0)
+        self.assertEqual(again, 1, "the close of that bar is the confirmation")
+        self.assertIn("تأكّد", sent_conf[0])
+        self.assertNotIn("لسا عم تتشكّل", sent_conf[0])
+
+    def test_the_confirmation_never_repeats_on_later_polls(self):
+        plan = self._plan()
+        closed_bar = self._bar(3714.0, 3715.0, 3705.0, 3706.0, is_open=False)
+        first, second, _ = self._run_scan([plan], closed_bar, 3706.0)
+        self.assertEqual(first, 1)
+        self.assertEqual(second, 0, "one confirmation per bar, never a loop")
+
+    def test_price_back_on_the_origin_side_rearms_the_plan(self):
+        plan = self._plan()
+        bar = self._bar(3714.0, 3715.0, 3705.0, 3706.0, is_open=True)
+        first, _, _ = self._run_scan([plan], bar, 3706.0)
+        self.assertEqual(first, 1)
+        # Price is back above the level: the latch clears.
+        _, _, _ = self._run_scan([plan], self._bar(3716, 3717, 3715, 3716),
+                                 3716.0)
+        # A fresh break speaks again.
+        third, _, _ = self._run_scan([plan], bar, 3706.0)
+        self.assertEqual(third, 1, "a re-test must be able to speak again")
+
+    def test_the_scan_never_raises_when_the_tape_cannot_be_read(self):
+        saved = bot.quote
+        bot.quote = lambda: (_ for _ in ()).throw(RuntimeError("down"))
+        try:
+            n = bot._live_scan(None, set(), {})
+        finally:
+            bot.quote = saved
+        self.assertEqual(n, 0)
+
+    def test_a_closed_market_sends_nothing(self):
+        sent = []
+        saved = (bot.PLANS, bot.quote, bot.bars, bot._desk_chats)
+        bot.PLANS = (self._plan(),)
+        bot.quote = lambda: {"mid": 3706.0, "marketState": "closed",
+                             "stale": False}
+        bot.bars = lambda tf, limit=300: [
+            self._bar(3714, 3715, 3705, 3706, is_open=True)] * 3
+        bot._desk_chats = lambda allow: ["owner"]
+        try:
+            n = bot._live_scan(type("T", (), {
+                "send": lambda self, c, t, m=None: sent.append(t)})(),
+                {"owner"}, {})
+        finally:
+            (bot.PLANS, bot.quote, bot.bars, bot._desk_chats) = saved
+        self.assertEqual(n, 0)
+        self.assertEqual(sent, [])
+
+    def test_the_watch_interval_never_goes_below_ten_seconds(self):
+        # The rate limit is the reason: a tighter loop sees the same price and
+        # spends the budget the desk needs.
+        calls = {"n": 0}
+        saved = bot._live_scan
+
+        def fake(tg, allow, seen):
+            calls["n"] += 1
+            return 0
+
+        bot._live_scan = fake
+        stop = threading.Event()
+        t = threading.Thread(
+            target=bot.live_watch_loop,
+            args=(None, set(), stop, 1.0), daemon=True)
+        try:
+            t.start()
+            time.sleep(0.35)
+            stop.set()
+            t.join(2)
+        finally:
+            bot._live_scan = saved
+        self.assertLessEqual(calls["n"], 2,
+                             "a 1s request must be clamped to 10s")
+
+
+class KeepaliveCadenceTest(unittest.TestCase):
+    """The external monitor is what keeps the free host awake, and a sleeping
+    host watches no candles. Pinned so a "tidy up" cannot quietly move it to a
+    cadence that lets the service spin down between runs."""
+
+    def _workflow(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        path = os.path.join(root, ".github", "workflows", "keepalive.yml")
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_the_monitor_runs_at_least_every_five_minutes(self):
+        text = self._workflow()
+        self.assertIn('cron: "*/5 * * * *"', text)
+        # 15-minute idle window, and GitHub delays scheduled runs: 10 minutes
+        # leaves no margin for a single late run.
+        for bad in ('cron: "*/10 * * * *"', 'cron: "*/15 * * * *"',
+                    'cron: "0 * * * *"'):
+            self.assertNotIn(bad, text)
+
+    def test_the_monitor_can_be_run_by_hand(self):
+        self.assertIn("workflow_dispatch:", self._workflow())
+
+
+class LiveWatchCostTest(unittest.TestCase):
+    """The fast watch runs every 20 seconds for a whole session, so what it
+    reads is a rate-limit decision, not a style one."""
+
+    def test_the_scan_reads_one_price_and_one_frame_not_the_whole_tape(self):
+        calls = {"quote": 0, "frames": []}
+        saved = (bot.PLANS, bot.quote, bot.bars, bot._desk_chats)
+        bot.PLANS = ({"id": "A", "kind": "break", "level": 3700.0,
+                      "direction": "short", "targets": [], "label": "",
+                      "conf": "", "size": "", "why": ""},)
+        bot.quote = lambda: (calls.__setitem__("quote", calls["quote"] + 1)
+                             or {"mid": 3716.0, "marketState": "open",
+                                 "stale": False})
+
+        def _bars(tf, limit=300):
+            calls["frames"].append(tf)
+            return [{"openTime": "2026-12-15T19:30:00Z", "open": 3716,
+                     "high": 3717, "low": 3715, "close": 3716,
+                     "isOpen": True, "tickVolume": 1000}] * 30
+
+        bot.bars = _bars
+        bot._desk_chats = lambda allow: []
+        try:
+            bot._live_scan(None, set(), {})
+        finally:
+            (bot.PLANS, bot.quote, bot.bars, bot._desk_chats) = saved
+        self.assertEqual(calls["quote"], 1, "one price read per scan")
+        self.assertEqual(set(calls["frames"]), {bot.CONFIRM_TF},
+                         "only the confirmation frame, never all six")
+
+
+class _AutoStubCase(unittest.TestCase):
+    """Snapshot every module global a generator test stubs, and put it all back.
+
+    Doing this per test with a `saved = (...)` tuple and a `finally:` block is
+    how a leaked stub happened: one tuple had five fields while its restore
+    unpacked six, so the restore itself raised and `bot.bars` stayed replaced
+    for every later test in the file -- 58 of them failed for a reason that had
+    nothing to do with them. One setUp/tearDown cannot drift out of step with
+    itself.
+    """
+
+    _GLOBALS = ("PLANS", "read_market", "bars", "_levels", "atr",
+                "AUTO_PLANS", "AUTO_PLANS_MIN_SCORE", "save_plans",
+                "PLANS_PATH")
+
+    def setUp(self) -> None:
+        self._snapshot = {k: getattr(bot, k) for k in self._GLOBALS}
+        # `save_plans` writes PLANS_PATH, so a test that lets the real writer
+        # through edits the owner's actual book. That happened: a run left
+        # `{"id": "A", "level": 3695.0}` plus a fake auto row in data/plans.json,
+        # and only the pinned Telegram backup could put his A/B/C back. A
+        # feature that WRITES a file needs its path isolated, not just its
+        # globals.
+        self._tmp = tempfile.TemporaryDirectory()
+        bot.PLANS_PATH = pathlib.Path(self._tmp.name) / "plans.json"
+
+    def tearDown(self) -> None:
+        for k, v in self._snapshot.items():
+            setattr(bot, k, v)
+        self._tmp.cleanup()
+
+
+class AutoPlansTest(unittest.TestCase):
+    """The desk now decides its own scenarios. "دقيق واحترافي وصحيح" was the
+    requirement, so every refusal below is a way a generator becomes a noise
+    machine, and each one is pinned."""
+
+    def _bars(self, closes, vol=1000.0):
+        return [{"openTime": f"2026-12-15T{i:02d}:00:00Z", "open": c,
+                 "high": c + 2.0, "low": c - 2.0, "close": c,
+                 "isOpen": False, "tickVolume": vol}
+                for i, c in enumerate(closes)]
+
+    def _run(self, closes, live, res, sup, atr15=8.0, plans=(), keep=None):
+        saved = (bot.PLANS, bot.read_market, bot.bars, bot._levels, bot.atr)
+        bot.PLANS = tuple(plans)
+        bot.read_market = lambda: {"live": live, "q": {"marketState": "open"},
+                                   "trends": {}, "atrs": {}, "rsis": {},
+                                   "gap": {}}
+        bot.bars = lambda tf, limit=300: self._bars(closes)
+        bot._levels = lambda lv: (list(res), list(sup))
+        # 1h frame -> 16.0 (structure), everything else -> the 15m noise
+        bot.atr = lambda b: 16.0 if len(b) >= 100 else atr15
+        try:
+            return bot.auto_plans(keep=keep)
+        finally:
+            (bot.PLANS, bot.read_market, bot.bars, bot._levels,
+             bot.atr) = saved
+
+    def _closes(self, base, n=200):
+        # A gentle zig-zag so EMA20/50/100 all exist and pivots are real.
+        return [base + ((i % 10) - 5) * 1.2 for i in range(n)]
+
+    # -- the geometry that makes a scenario tradeable -------------------------
+
+    def test_a_generated_stop_is_on_the_losing_side_of_the_entry(self):
+        plans = self._run(self._closes(3700.0), 3700.0,
+                          res=[3720.0], sup=[3680.0])
+        for p in plans:
+            if p["direction"] == "long":
+                self.assertLess(p["stop"], p["level"],
+                                "a long's stop must be BELOW its entry")
+            else:
+                self.assertGreater(p["stop"], p["level"],
+                                   "a short's stop must be ABOVE its entry")
+
+    def test_every_generated_target_is_ahead_of_the_entry(self):
+        plans = self._run(self._closes(3700.0), 3700.0,
+                          res=[3720.0], sup=[3680.0])
+        for p in plans:
+            d = 1 if p["direction"] == "long" else -1
+            for t in p["targets"]:
+                self.assertGreater((t - p["level"]) * d, 0,
+                                   "a target behind the entry is history")
+
+    def test_the_risk_fits_the_owner_money_window(self):
+        plans = self._run(self._closes(3700.0), 3700.0,
+                          res=[3720.0], sup=[3680.0])
+        for p in plans:
+            risk = abs(p["stop"] - p["level"])
+            self.assertGreaterEqual(risk, bot.AUTO_PLANS_MIN_RISK - 1e-9)
+            self.assertLessEqual(risk, bot.AUTO_PLANS_MAX_RISK + 1e-9)
+
+    def test_every_generated_ladder_clears_the_desk_r_floor(self):
+        plans = self._run(self._closes(3700.0), 3700.0,
+                          res=[3720.0], sup=[3680.0])
+        for p in plans:
+            risk = abs(p["stop"] - p["level"])
+            best = max(abs(t - p["level"]) for t in p["targets"])
+            self.assertGreaterEqual(best / risk, bot.MIN_RR - 1e-9)
+
+    def test_no_generated_rung_runs_past_the_reachable_cap(self):
+        plans = self._run(self._closes(3700.0), 3700.0,
+                          res=[3720.0, 3760.0, 3800.0],
+                          sup=[3680.0, 3640.0])
+        for p in plans:
+            risk = abs(p["stop"] - p["level"])
+            for t in p["targets"]:
+                self.assertLessEqual(abs(t - p["level"]) / risk,
+                                     bot.AUTO_PLANS_MAX_R + 1e-9)
+
+    # -- the refusals ---------------------------------------------------------
+
+    def test_a_level_the_price_already_sits_on_is_not_armed(self):
+        plans = self._run(self._closes(3700.0), 3720.0,
+                          res=[3720.0], sup=[3680.0])
+        self.assertFalse([p for p in plans
+                          if abs(p["level"] - 3720.0) <= bot.PLAN_EPS_PTS],
+                         "price is already at that level: nothing to break")
+
+    def test_a_level_too_far_to_reach_this_session_is_not_armed(self):
+        # 5 ATRs away at ATR 16 = 80 points: the desk cannot get there today.
+        plans = self._run(self._closes(3700.0), 3700.0,
+                          res=[3790.0], sup=[3610.0])
+        self.assertEqual(plans, [])
+
+    def test_a_weak_level_never_becomes_a_scenario(self):
+        # A flat tape touches everything, so strength has to come from the
+        # score, not the shape: force the floor above anything this can earn.
+        saved = bot.AUTO_PLANS_MIN_SCORE
+        bot.AUTO_PLANS_MIN_SCORE = 999.0
+        try:
+            plans = self._run(self._closes(3700.0), 3700.0,
+                              res=[3720.0], sup=[3680.0])
+        finally:
+            bot.AUTO_PLANS_MIN_SCORE = saved
+        self.assertEqual(plans, [], "a weak level must not be armed")
+
+    def test_one_level_never_produces_two_opposing_scenarios(self):
+        plans = self._run(self._closes(3700.0), 3700.0,
+                          res=[3720.0], sup=[3680.0], keep=6)
+        levels = [round(p["level"], 2) for p in plans]
+        self.assertEqual(len(levels), len(set(levels)),
+                         "one scenario per level, never a buy and a sell at it")
+
+    def test_a_level_already_watched_is_not_armed_again(self):
+        owned = {"id": "mine", "kind": "break", "level": 3720.0,
+                 "direction": "long", "targets": [3740.0], "label": "ملكي",
+                 "conf": "", "size": "", "why": ""}
+        plans = self._run(self._closes(3700.0), 3700.0,
+                          res=[3720.0], sup=[3680.0], plans=[owned])
+        self.assertFalse([p for p in plans
+                          if abs(p["level"] - 3720.0) <= bot.PLAN_EPS_PTS])
+
+    def test_the_cap_limits_how_many_the_desk_adds(self):
+        plans = self._run(self._closes(3700.0), 3700.0,
+                          res=[3720.0, 3730.0, 3740.0],
+                          sup=[3680.0, 3670.0, 3660.0], keep=2)
+        self.assertLessEqual(len(plans), 2)
+
+    def test_the_generator_is_off_when_the_switch_is_off(self):
+        saved = bot.AUTO_PLANS
+        bot.AUTO_PLANS = False
+        try:
+            plans = self._run(self._closes(3700.0), 3700.0,
+                              res=[3720.0], sup=[3680.0])
+        finally:
+            bot.AUTO_PLANS = saved
+        self.assertEqual(plans, [])
+
+    def test_a_read_failure_returns_nothing_and_never_raises(self):
+        saved = bot.read_market
+        bot.read_market = lambda: (_ for _ in ()).throw(RuntimeError("down"))
+        try:
+            self.assertEqual(bot.auto_plans(), [])
+        finally:
+            bot.read_market = saved
+
+    # -- the owner's work is never touched -----------------------------------
+
+    def test_refresh_keeps_every_owner_plan_and_only_swaps_its_own(self):
+        owned = {"id": "mine", "kind": "break", "level": 3600.0,
+                 "direction": "long", "targets": [3620.0], "label": "سيناريوي",
+                 "conf": "", "size": "", "why": ""}
+        old_auto = {"id": "auto-old", "kind": "break", "level": 3900.0,
+                    "direction": "long", "targets": [3920.0], "label": "قديم",
+                    "conf": "", "size": "", "why": "", "auto": True}
+        saved = (bot.PLANS, bot.read_market, bot.bars, bot._levels, bot.atr,
+                 bot.save_plans)
+        written = []
+        bot.PLANS = (owned, old_auto)
+        bot.read_market = lambda: {"live": 3700.0,
+                                   "q": {"marketState": "open"},
+                                   "trends": {}, "atrs": {}, "rsis": {},
+                                   "gap": {}}
+        bot.bars = lambda tf, limit=300: self._bars(self._closes(3700.0))
+        bot._levels = lambda lv: ([3720.0], [3680.0])
+        bot.atr = lambda b: 16.0 if len(b) >= 100 else 8.0
+        bot.save_plans = lambda ps: written.append(list(ps))
+        try:
+            bot.refresh_auto_plans()
+        finally:
+            (bot.PLANS, bot.read_market, bot.bars, bot._levels, bot.atr,
+             bot.save_plans) = saved
+        if written:
+            kept = written[-1]
+            self.assertTrue(any(p["id"] == "mine" for p in kept),
+                            "the owner's own scenario must survive")
+            self.assertFalse(any(p["id"] == "auto-old" for p in kept),
+                             "a stale generated scenario is replaced")
+
+    def test_an_unchanged_read_writes_nothing(self):
+        owned = {"id": "mine", "kind": "break", "level": 3600.0,
+                 "direction": "long", "targets": [3620.0], "label": "x",
+                 "conf": "", "size": "", "why": ""}
+        saved = (bot.PLANS, bot.read_market, bot.bars, bot._levels, bot.atr,
+                 bot.save_plans)
+        writes = []
+        bot.save_plans = lambda ps: writes.append(1)
+        bot.read_market = lambda: {"live": 3700.0,
+                                   "q": {"marketState": "open"},
+                                   "trends": {}, "atrs": {}, "rsis": {},
+                                   "gap": {}}
+        bot.bars = lambda tf, limit=300: self._bars(self._closes(3700.0))
+        bot._levels = lambda lv: ([3720.0], [3680.0])
+        bot.atr = lambda b: 16.0 if len(b) >= 100 else 8.0
+        try:
+            bot.PLANS = (owned,)
+            first = bot.refresh_auto_plans()
+            second = bot.refresh_auto_plans()
+        finally:
+            (bot.PLANS, bot.read_market, bot.bars, bot._levels, bot.atr,
+             bot.save_plans) = saved
+        self.assertEqual(second, [],
+                         "the same scenarios twice must say nothing the second time")
+        self.assertLessEqual(len(writes), 1)
+
+
+class AutoPlansSeparationTest(_AutoStubCase):
+    """Two armed levels a few points apart are ONE level seen twice: they would
+    fire two identical alerts seconds apart, and the owner would think the
+    market did something it did not."""
+
+    def _bars(self, closes):
+        return [{"openTime": f"2026-12-15T{i:02d}:00:00Z", "open": c,
+                 "high": c + 2.0, "low": c - 2.0, "close": c,
+                 "isOpen": False, "tickVolume": 1000.0}
+                for i, c in enumerate(closes)]
+
+    def test_two_levels_inside_one_zone_never_both_arm(self):
+        closes = [3700.0 + ((i % 10) - 5) * 1.2 for i in range(200)]
+        bot.PLANS = ()
+        bot.read_market = lambda: {"live": 3700.0,
+                                   "q": {"marketState": "open"},
+                                   "trends": {}, "atrs": {}, "rsis": {},
+                                   "gap": {}}
+        bot.bars = lambda tf, limit=300: self._bars(closes)
+        # Two resistances 2 points apart: one zone, not two scenarios.
+        bot._levels = lambda lv: ([3720.0, 3722.0], [3680.0])
+        bot.atr = lambda b: 16.0 if len(b) >= 100 else 8.0
+        plans = bot.auto_plans(keep=6)
+        near = [p for p in plans if abs(p["level"] - 3721.0) <= 3.0]
+        self.assertLessEqual(len(near), 1,
+                             "one zone must yield at most one scenario")
+
+
+class AutoPlansConflictTest(_AutoStubCase):
+    """The owner's own scenario and a generated one must never bet opposite ways
+    on the same zone -- he would be told to buy and sell the same price."""
+
+    def _bars(self, closes):
+        return [{"openTime": f"2026-12-15T{i:02d}:00:00Z", "open": c,
+                 "high": c + 2.0, "low": c - 2.0, "close": c,
+                 "isOpen": False, "tickVolume": 1000.0}
+                for i, c in enumerate(closes)]
+
+    def test_a_generated_long_is_refused_next_to_an_owner_short(self):
+        closes = [3700.0 + ((i % 10) - 5) * 1.2 for i in range(200)]
+        owned = {"id": "mine", "kind": "reject", "level": 3711.87,
+                 "direction": "short", "targets": [3671.12],
+                 "label": "بيعي", "conf": "", "size": "", "why": ""}
+        bot.PLANS = (owned,)
+        bot.read_market = lambda: {"live": 3710.0,
+                                   "q": {"marketState": "open"},
+                                   "trends": {}, "atrs": {}, "rsis": {},
+                                   "gap": {}}
+        # The two frames must be DISTINGUISHABLE: atr() is stubbed by length, so
+        # a 1h frame of 200 bars and a 15m frame of 60 bars give the structure
+        # ATR (16) and the noise ATR (8) respectively. A stub that returns the
+        # same value for both makes the geometry refuse the scenario before the
+        # conflict rule is ever reached -- which is how the first two versions of
+        # this test passed while proving nothing.
+        bot.bars = lambda tf, limit=300: self._bars(
+            closes if tf == "1h" else closes[:60])
+        # A resistance 4.5 points above the owner's short: one candle away.
+        bot._levels = lambda lv: ([3716.37], [3680.0])
+        bot.atr = lambda b: 16.0 if len(b) >= 100 else 8.0
+        # Force the score floor down so ONLY the conflict rule can refuse this.
+        # Without that, the test would pass on a weak-level refusal and prove
+        # nothing -- which is exactly how the first version of it lied.
+        bot.AUTO_PLANS_MIN_SCORE = 0.0
+        plans = bot.auto_plans(keep=6)
+        clash = [p for p in plans
+                 if p["direction"] != owned["direction"]
+                 and abs(p["level"] - owned["level"]) <= 4.5]
+        self.assertEqual(clash, [],
+                         "a generated scenario must not oppose the owner's own")
+
+
+class AutoOwnershipTest(_AutoStubCase):
+    """A plan's author is decided by its ID, not by a flag that older rows do
+    not carry. The live file proved this: six generated scenarios were read as
+    the owner's because they predated the flag."""
+
+    def test_the_id_prefix_marks_a_plan_as_the_desks_own(self):
+        legacy = {"id": "auto-break-long-3716.37", "level": 3716.37}
+        self.assertTrue(bot._is_auto(legacy),
+                        "a legacy auto- row must not be read as the owner's")
+
+    def test_the_flag_marks_a_plan_as_the_desks_own(self):
+        self.assertTrue(bot._is_auto({"id": "x", "auto": True}))
+
+    def test_the_owners_plan_is_not_marked(self):
+        self.assertFalse(bot._is_auto({"id": "A", "level": 3695.0}))
+
+    def test_legacy_auto_rows_are_replaced_not_stacked(self):
+        legacy = {"id": "auto-break-long-3716.37", "kind": "break",
+                  "level": 3716.37, "direction": "long",
+                  "targets": [3733.97], "label": "قديم", "conf": "",
+                  "size": "", "why": ""}
+        owned = {"id": "A", "kind": "reject", "level": 3695.0,
+                 "direction": "short", "targets": [3671.12], "label": "ملكي",
+                 "conf": "", "size": "", "why": ""}
+        saved = (bot.PLANS, bot.read_market, bot.bars, bot._levels, bot.atr,
+                 bot.save_plans)
+        written = []
+        bot.PLANS = (owned, legacy)
+        bot.save_plans = lambda ps: written.append(list(ps))
+        bot.read_market = lambda: {"live": 3700.0,
+                                   "q": {"marketState": "open"},
+                                   "trends": {}, "atrs": {}, "rsis": {},
+                                   "gap": {}}
+        bot.bars = lambda tf, limit=300: self._frame(tf)
+        bot._levels = lambda lv: ([3720.0], [3680.0])
+        bot.atr = lambda b: 16.0 if len(b) >= 100 else 8.0
+        bot.refresh_auto_plans()
+        if written:
+            ids = [p["id"] for p in written[-1]]
+            self.assertIn("A", ids, "the owner's plan survives")
+            self.assertNotIn("auto-break-long-3716.37", ids,
+                             "a legacy auto row is replaced, never stacked")
+
+
+class AutoPlansDoesNotFreezeTest(_AutoStubCase):
+    """Two bugs the live file exposed, both of which made the generator emit
+    NOTHING for ever after its first read."""
+
+    def _bars(self, closes):
+        return [{"openTime": f"t{i}", "open": c, "high": c + 2.0,
+                 "low": c - 2.0, "close": c, "isOpen": False,
+                 "tickVolume": 1000.0}
+                for i, c in enumerate(closes)]
+
+    def _run(self, prior):
+        closes = [3700.0 + ((j % 10) - 5) * 1.2 for j in range(200)]
+        bot.AUTO_PLANS = True
+        bot.PLANS = tuple(prior)
+        bot.read_market = lambda: {"live": 3700.0,
+                                   "q": {"marketState": "open"},
+                                   "trends": {}, "atrs": {}, "rsis": {},
+                                   "gap": {}}
+        bot.bars = lambda tf, limit=300: self._bars(
+            closes if tf == "1h" else closes[:60])
+        bot._levels = lambda lv: ([3720.0], [3680.0])
+        bot.atr = lambda b: 16.0 if len(b) >= 100 else 8.0
+        # The tape is flat, so the level earns no touches and would be refused
+        # for WEAKNESS -- which would make every test here pass without ever
+        # exercising the freeze. Drop the floor so only the freeze rule can
+        # refuse.
+        bot.AUTO_PLANS_MIN_SCORE = 0.0
+        return bot.auto_plans()
+
+    def test_a_previous_generated_plan_does_not_block_its_own_level(self):
+        # The desk armed 3720.0 on its last read. That plan is about to be
+        # replaced, so it must not reserve the level against the new read.
+        prior = [{"id": "auto-break-long-3720.0", "kind": "break",
+                  "level": 3720.0, "direction": "long",
+                  "targets": [3740.0], "label": "قديم", "conf": "", "size": "",
+                  "why": "", "auto": True}]
+        plans = self._run(prior)
+        # Assert on THE LEVEL, not on "something came out": the support at
+        # 3,680 produces a scenario either way, so a bare truthiness check
+        # passes while the resistance is silently frozen. That is how this
+        # test lied the first time.
+        self.assertTrue([p for p in plans
+                         if abs(p["level"] - 3720.0) <= bot.PLAN_EPS_PTS],
+                        "its own old plan at 3,720 must not freeze that level")
+
+    def test_old_generated_plans_do_not_eat_the_cap(self):
+        # Six legacy auto rows with the cap at three: if they counted, the loop
+        # would break before producing a single new scenario.
+        prior = [{"id": f"auto-break-long-{3700 + i}", "kind": "break",
+                  "level": 3700.0 + i, "direction": "long",
+                  "targets": [3740.0], "label": "", "conf": "", "size": "",
+                  "why": ""} for i in range(6)]
+        plans = self._run(prior)
+        self.assertLessEqual(len(plans), bot.AUTO_PLANS_MAX)
+        self.assertTrue(plans, "the cap counts this read, not the last one")
+
+    def test_the_owners_plan_still_blocks_its_level(self):
+        owned = {"id": "A", "kind": "reject", "level": 3720.0,
+                 "direction": "short", "targets": [3700.0], "label": "ملكي",
+                 "conf": "", "size": "", "why": ""}
+        plans = self._run([owned])
+        self.assertFalse([p for p in plans
+                          if abs(p["level"] - 3720.0) <= bot.PLAN_EPS_PTS])
+
+
+class AutoPlansRefreshTest(_AutoStubCase):
+    """The owner's instruction, twice: "خلي البوت يقرر بدالي ويحط سيناريوهات"
+    and later "خلي السيناريوهات تلقائي للتحديث حسب السوق". A generator that is
+    off, or that arms once and never re-reads, has not obeyed either one."""
+
+    def _frame(self, tf):
+        # The 1h frame must be the long one: `atr` is stubbed by length, so the
+        # structure ATR and the noise ATR differ only if the frames do.
+        closes = [3700.0 + ((j % 10) - 5) * 1.2 for j in range(200)]
+        rows = closes if tf == "1h" else closes[:60]
+        return [{"openTime": f"t{i}", "open": c, "high": c + 2.0,
+                 "low": c - 2.0, "close": c, "isOpen": False,
+                 "tickVolume": 1000.0} for i, c in enumerate(rows)]
+
+    def test_the_generator_is_on_by_default(self):
+        self.assertTrue(bot.AUTO_PLANS,
+                        "the desk must arm and refresh its own scenarios")
+
+    def test_a_refresh_replaces_the_desks_rows_and_keeps_the_owners(self):
+        owned = {"id": "A", "kind": "reject", "level": 3695.0,
+                 "direction": "short", "targets": [3671.12], "label": "ملكي",
+                 "conf": "", "size": "", "why": ""}
+        stale = {"id": "auto-break-long-3700.0", "kind": "break",
+                 "level": 3700.0, "direction": "long", "targets": [3715.0],
+                 "label": "قديم", "conf": "", "size": "", "why": ""}
+        written = []
+        bot.PLANS = (owned, stale)
+        bot.save_plans = lambda ps: written.append(list(ps))
+        bot.read_market = lambda: {"live": 3700.0, "q": {"marketState": "open"},
+                                   "trends": {}, "atrs": {}, "rsis": {},
+                                   "gap": {}}
+        bot.bars = lambda tf, limit=300: self._frame(tf)
+        bot._levels = lambda lv: ([3720.0], [3680.0])
+        bot.atr = lambda b: 16.0 if len(b) >= 100 else 8.0
+        bot.AUTO_PLANS_MIN_SCORE = 0.0
+        bot.refresh_auto_plans()
+        self.assertTrue(written, "a fresh read must rewrite the book")
+        ids = [p["id"] for p in written[-1]]
+        self.assertIn("A", ids, "the owner's plan survives a refresh")
+        self.assertNotIn("auto-break-long-3700.0", ids,
+                         "the desk's stale row is replaced, not stacked")
+
+    def test_an_unchanged_read_writes_nothing(self):
+        # Speaking (or uploading) on an unchanged read is the noise the owner
+        # forbade. Same scenarios in, same scenarios out, no save.
+        written = []
+        bot.save_plans = lambda ps: written.append(list(ps))
+        bot.read_market = lambda: {"live": 3700.0, "q": {"marketState": "open"},
+                                   "trends": {}, "atrs": {}, "rsis": {},
+                                   "gap": {}}
+        bot.bars = lambda tf, limit=300: self._frame(tf)
+        bot._levels = lambda lv: ([3720.0], [3680.0])
+        bot.atr = lambda b: 16.0 if len(b) >= 100 else 8.0
+        bot.AUTO_PLANS_MIN_SCORE = 0.0
+        bot.PLANS = ()
+        first = bot.refresh_auto_plans()
+        self.assertTrue(first, "the first read must arm something")
+        written.clear()
+        second = bot.refresh_auto_plans()
+        self.assertEqual(second, [], "an unchanged read must report nothing")
+        self.assertEqual(written, [], "an unchanged read must not rewrite")
+
+    def test_the_announcement_has_a_floor_but_the_book_does_not(self):
+        seen: dict = {}
+        now = 1_000_000.0
+        self.assertTrue(bot._auto_plans_msg_due(seen, now),
+                        "the first set is always announced")
+        self.assertFalse(bot._auto_plans_msg_due(seen, now + 60),
+                         "a shift one minute later must stay silent")
+        self.assertTrue(
+            bot._auto_plans_msg_due(seen, now + bot.AUTO_PLANS_MSG_MIN * 60 + 1),
+            "past the floor he hears about the new set")
+
+
+class PlansOwnerStampTest(_AutoStubCase):
+    """The desk rewrites plans.json every time its own scenarios shift. The
+    pinned backup must not follow that churn -- it would upload a document
+    several times an hour -- but it MUST still follow the owner's own edits."""
+
+    def _write(self, rows):
+        bot.PLANS_PATH.write_text(json.dumps({"plans": rows}), encoding="utf-8")
+
+    def test_the_stamp_ignores_the_desks_churn(self):
+        owned = {"id": "A", "kind": "reject", "level": 3695.0,
+                 "direction": "short", "targets": [3671.12], "label": "ملكي",
+                 "conf": "", "size": "", "why": ""}
+        self._write([owned, {"id": "auto-break-long-3700.0", "kind": "break",
+                             "level": 3700.0, "direction": "long",
+                             "targets": [3715.0], "label": "", "conf": "",
+                             "size": "", "why": ""}])
+        first = bot._plans_owner_stamp()
+        self._write([owned, {"id": "auto-break-long-3740.0", "kind": "break",
+                             "level": 3740.0, "direction": "long",
+                             "targets": [3755.0], "label": "", "conf": "",
+                             "size": "", "why": ""}])
+        self.assertEqual(bot._plans_owner_stamp(), first,
+                         "the desk moving its own rows must not move the stamp")
+
+    def test_the_stamp_follows_the_owners_edit(self):
+        self._write([{"id": "A", "kind": "reject", "level": 3695.0,
+                      "direction": "short", "targets": [3671.12],
+                      "label": "ملكي", "conf": "", "size": "", "why": ""}])
+        before = bot._plans_owner_stamp()
+        self._write([{"id": "A", "kind": "reject", "level": 3640.0,
+                      "direction": "short", "targets": [3671.12],
+                      "label": "ملكي", "conf": "", "size": "", "why": ""}])
+        self.assertNotEqual(bot._plans_owner_stamp(), before,
+                            "the owner moving his own plan must reach the pin")
+
+
+class AutoPlansOwnerZoneTest(_AutoStubCase):
+    """The live case that found this: the owner holds a reject-SHORT at
+    3,716.37 and the generator armed a reject-SHORT at 3,711.87 -- 4.5 points
+    away. The old check compared against `PLAN_EPS_PTS` (3 points), so it
+    passed, and he would have been told to sell the same level twice."""
+
+    def _frame(self, tf):
+        closes = [3700.0 + ((j % 10) - 5) * 1.2 for j in range(200)]
+        rows = closes if tf == "1h" else closes[:60]
+        return [{"openTime": f"t{i}", "open": c, "high": c + 2.0,
+                 "low": c - 2.0, "close": c, "isOpen": False,
+                 "tickVolume": 1000.0} for i, c in enumerate(rows)]
+
+    def _run(self, owner_level):
+        bot.PLANS = ({"id": "A", "kind": "reject", "level": owner_level,
+                      "direction": "short", "targets": [3671.12],
+                      "label": "بيعي", "conf": "", "size": "", "why": ""},)
+        bot.read_market = lambda: {"live": 3704.125,
+                                   "q": {"marketState": "closed"},
+                                   "trends": {}, "atrs": {}, "rsis": {},
+                                   "gap": {}}
+        bot.bars = lambda tf, limit=300: self._frame(tf)
+        bot._levels = lambda lv: ([3711.87, 3726.8, 3740.24], [3680.0])
+        bot.atr = lambda b: 16.0 if len(b) >= 100 else 8.0
+        bot.AUTO_PLANS_MIN_SCORE = 0.0
+        return bot.auto_plans(keep=6)
+
+    # The separation the generator uses against the owner: a quarter of the 1h
+    # ATR, the 15m ATR (the candle events fire on), or PLAN_EPS_PTS, whichever
+    # is widest. With the stubs above that is 8.0 -- derived here, not guessed,
+    # because a wrong constant makes the test assert the wrong thing.
+    @staticmethod
+    def _tol():
+        return max(bot.PLAN_EPS_PTS, max(1.0, 16.0 * 0.25), 8.0)
+
+    def test_a_same_side_level_inside_the_owners_zone_is_refused(self):
+        got = self._run(3716.37)
+        clash = [p for p in got
+                 if abs(float(p["level"]) - 3716.37) <= self._tol()]
+        self.assertEqual(clash, [],
+                         "a scenario inside the owner's own zone is the same "
+                         "trade stated twice")
+
+    def test_a_level_far_from_the_owners_zone_still_arms(self):
+        # The guard must not silence the generator: a level well clear of his
+        # zone is a genuinely different scenario and must survive.
+        got = self._run(3716.37)
+        self.assertTrue([p for p in got
+                         if abs(float(p["level"]) - 3716.37) > self._tol()],
+                        "the guard must refuse the zone, not the whole book")

@@ -15,6 +15,7 @@ Run:  python3 bot.py          (long-polls Telegram and answers buttons)
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -458,6 +459,79 @@ def _parse_plans(spec: str) -> tuple[dict, ...]:
     return tuple(out)
 
 
+# ON by default: the owner asked for it in his words -- "خلي البوت يقرر بدالي
+# ويحط سيناريوهات" and again "خلي السيناريوهات تلقائي للتحديث حسب السوق". The
+# desk arms its own scenarios from the levels the market has already proved and
+# re-reads them every cycle, so they track the tape instead of going stale.
+# DESK_AUTO_PLANS=0 stops it without a code change.
+AUTO_PLANS = os.environ.get("DESK_AUTO_PLANS", "1").strip().lower() not in \
+    ("0", "false", "no", "off")
+# How many scenarios the desk may arm at once. The owner's own plans are never
+# counted or evicted -- this cap is only on what the DESK adds.
+AUTO_PLANS_MAX = int(os.environ.get("DESK_AUTO_PLANS_MAX", "3") or "3")
+# A level earns a scenario only at this strength or better. The scale is
+# _level_score's: touches, EMA confluence, volume node, ATR distance.
+AUTO_PLANS_MIN_SCORE = float(os.environ.get("DESK_AUTO_PLANS_MIN", "10") or "10")
+# How far a level may sit from the price, in 1h ATRs, to still be a scenario.
+# Beyond this the desk cannot reach it in a session, so it is a wish, not a
+# plan -- the same rule `STALE_ATR` already applies to a plan going stale.
+AUTO_PLANS_MAX_ATR = float(os.environ.get("DESK_AUTO_PLANS_MAX_ATR", "2.5") or "2.5")
+# The risk a generated scenario may carry, in points. The owner's own money
+# window is $8-12 at 0.01 lot, so a scenario that risks $22 is one he cannot
+# take without breaking his own rule -- and a plan he cannot execute is noise.
+AUTO_PLANS_MAX_RISK = float(
+    os.environ.get("DESK_AUTO_PLANS_MAX_RISK", str(STOP_MAX_USD / POINT_VALUE))
+    or str(STOP_MAX_USD / POINT_VALUE))
+AUTO_PLANS_MIN_RISK = float(
+    os.environ.get("DESK_AUTO_PLANS_MIN_RISK", str(STOP_MIN_USD / POINT_VALUE))
+    or str(STOP_MIN_USD / POINT_VALUE))
+# The furthest a generated rung may sit, in R. `_target_ladder` runs to
+# TARGET_LADDER_MAX_USD ($70) because it is the upside plan on a card; an armed
+# scenario needs targets a session can reach, or it will never be taken out.
+AUTO_PLANS_MAX_R = float(os.environ.get("DESK_AUTO_PLANS_MAX_R", "3.0") or "3.0")
+# The prefix every generated plan carries in its id, so the desk can always
+# tell its own work from the owner's and never overwrite what he wrote.
+# How often the desk may ANNOUNCE a fresh set of its own scenarios. The book
+# itself is refreshed every cycle -- that is the point of "تحديث حسب السوق" --
+# but on a moving tape the armed set can shift several times an hour, and a
+# message per shift is noise, not information. The owner hears about the new
+# set on a floor, and reads the live set on the map or with one tap.
+AUTO_PLANS_MSG_MIN = float(
+    os.environ.get("DESK_AUTO_PLANS_MSG_MIN", "30") or "30")
+
+AUTO_ID_PREFIX = "auto-"
+
+
+def _is_auto(plan: dict) -> bool:
+    """Is this scenario the DESK's own work rather than the owner's?
+
+    The `auto` flag alone is not enough. Plans written by an earlier version of
+    the generator carry the `auto-` id prefix but no flag, and the live file
+    proved it: six of nine scenarios were generated and every one of them was
+    read as the owner's -- so they were counted against his cap, never refreshed,
+    and a regeneration would have stacked a second set on top of them. The id is
+    the durable fact (it is what the generator writes and what survives a
+    round-trip through JSON); the flag is a hint that older rows do not have.
+    """
+    return bool(plan.get("auto")) or str(plan.get("id", "")).startswith(
+        AUTO_ID_PREFIX)
+
+
+def _drop_auto(plans) -> tuple[dict, ...]:
+    """Strip the desk's own scenarios while the generator is switched off.
+
+    With the generator ON this is a no-op: the desk's scenarios are kept and
+    refreshed normally. With it OFF (`DESK_AUTO_PLANS=0`) this strips them at
+    every ENTRY -- the file, the `DESK_PLANS` seed, and the pinned backup -- not
+    just at write time. Deleting them from the file alone is not enough on
+    Render: the container has no disk, so every restart re-seeds `plans` from the
+    pinned Telegram backup and a write-time-only filter would hand them back.
+    """
+    if AUTO_PLANS:
+        return tuple(plans)
+    return tuple(p for p in plans if not _is_auto(p))
+
+
 def load_plans() -> tuple[dict, ...]:
     """The armed plans: the saved file if present, else the env seed.
 
@@ -473,10 +547,10 @@ def load_plans() -> tuple[dict, ...]:
     try:
         d = json.loads(PLANS_PATH.read_text(encoding="utf-8"))
         if isinstance(d, dict) and isinstance(d.get("plans"), list):
-            return _parse_plans(json.dumps(d["plans"]))
+            return _drop_auto(_parse_plans(json.dumps(d["plans"])))
     except (ValueError, OSError):
         pass
-    return _parse_plans(os.environ.get("DESK_PLANS", "") or "")
+    return _drop_auto(_parse_plans(os.environ.get("DESK_PLANS", "") or ""))
 
 
 def save_plans(plans) -> None:
@@ -8540,6 +8614,29 @@ def _dump_journal() -> dict:
             "push_subs": _push_subs()}
 
 
+def _plans_owner_stamp() -> str:
+    """A stamp that moves only when the OWNER's own plans change.
+
+    The desk rewrites this same file every time its own scenarios shift, which
+    on a moving tape is several times an hour. Handing the raw mtime to the
+    backup loop would upload a pinned DOCUMENT at that rate -- the exact noise
+    the owner forbade ("speak only on change"). Hashing just HIS rows keeps his
+    edits durable while the desk's churn stays silent. The desk's rows are not
+    lost by this: they are regenerated from the tape on the first cycle after a
+    restart, which is cheaper and fresher than restoring yesterday's.
+    """
+    try:
+        d = json.loads(PLANS_PATH.read_text(encoding="utf-8"))
+        rows = d.get("plans") if isinstance(d, dict) else None
+    except (ValueError, OSError):
+        return "0"
+    owned = [r for r in (rows or [])
+             if isinstance(r, dict) and not _is_auto(r)]
+    return hashlib.sha256(
+        json.dumps(owned, sort_keys=True, ensure_ascii=False)
+        .encode()).hexdigest()
+
+
 def backup_journal(tg: Telegram) -> bool:
     """Upload the journal as a document and pin it. The pin is the pointer a
     fresh container reads at startup, so the journal outlives the filesystem."""
@@ -8702,10 +8799,11 @@ def backup_loop(tg: Telegram, poll_s: int = 60,
                      # The owner's armed plans and watch points ride the pinned
                      # copy, but nothing re-uploaded it when they changed -- so
                      # a plan he DROPPED stayed in the blob and came back on the
-                     # next Render boot (fresh disk, restore from the pin). Only
-                     # his own edits touch these files, so watching them costs
-                     # an upload per edit, never a repeating one.
-                     PLANS_PATH.stat().st_mtime if PLANS_PATH.exists() else 0.0,
+                     # next Render boot (fresh disk, restore from the pin).
+                     # `_plans_owner_stamp` hashes only HIS rows: the desk now
+                     # rewrites this file every time its own scenarios shift, and
+                     # a raw mtime would upload a document at that rate.
+                     _plans_owner_stamp(),
                      WATCH_POINTS_PATH.stat().st_mtime
                      if WATCH_POINTS_PATH.exists() else 0.0)
             if stamp != last:
@@ -9939,6 +10037,60 @@ def _entry_drift(plan: dict, p: dict) -> str:
             f"${actual:.0f} بدل ${written:.0f} اللي كتبته.")
 
 
+def _live_plan_card(plan: dict, p: dict, hit: dict, stage: str) -> str:
+    """The card for a level crossed on the FORMING bar -- fast, and honest.
+
+    `stage` is "fast" (the bar is still open) or "confirmed" (it closed). The two
+    must never look alike: a live-bar read can repaint, so the fast card carries
+    a verdict and a warning that the number can still move, while the confirmed
+    card is the one a trade should be based on.
+
+    The verdict answers the owner's question -- "is the break fake or real?" --
+    with the only honest instrument available before the bar closes: how far the
+    price has travelled past the level in ATRs. It is labelled as an early read,
+    never as a confirmation.
+    """
+    d = plan["direction"]
+    arrow = "🟢 شراء" if d == "long" else "🔴 بيع"
+    kind_txt = "كسر" if plan["kind"] == "break" else "فيتل وارتجاع"
+    if stage == "confirmed":
+        head = "✅ <b>تأكّد — الشمعة سكّرت</b>"
+    else:
+        head = "⚡ <b>كسر سريع — الشمعة لسا عم تتشكّل</b>"
+    lines = [head]
+    if plan["label"]:
+        lines.append(f"<b>{esc(plan['label'])}</b>")
+    lines += ["", f"<b>الحدث:</b> {kind_txt} عند <b>{num(plan['level'])}</b>",
+              f"<b>السعر:</b> <b>{num(hit['close'])}</b>"]
+    if stage != "confirmed":
+        v = hit.get("verdict")
+        if v == "real":
+            lines.append(f"📏 <b>الحكم: يبدو حقيقي</b> — {esc(hit.get('why') or '')}")
+        elif v == "suspect":
+            lines.append(f"⚠️ <b>الحكم: مشكوك فيه</b> — {esc(hit.get('why') or '')}")
+        else:
+            lines.append("📏 الحكم: ما في تقلّب كافي للحكم — انتبه")
+        lines.append("")
+        lines.append("⚠️ <i>لسا ما تأكّد: الشمعة الحيّة بتقدر ترجع. "
+                     "هاد تنبيه سريع، مش إشارة دخول.</i>")
+    else:
+        lines.append("✅ <i>الشمعة سكّرت — هاد هو التأكيد اللي بتتداول عليه.</i>")
+    rungs = _plan_rungs(plan, p, {})
+    lines += ["", f"{arrow}",
+              f"  الدخول: <b>{num(p['entry'])}</b>",
+              (f"  الوقف: <b>{num(p['stop'])}</b> "
+               f"({p['risk_pts']:.0f} نقطة · −${p['risk_usd']:.0f})")]
+    if rungs:
+        lines.append("  🎯 الأهداف:")
+        for i, t in enumerate(rungs, 1):
+            gain = (t - p["entry"]) * (1 if d == "long" else -1)
+            rr = gain / p["risk_pts"] if p["risk_pts"] else 0
+            lines.append(f"     {i}. <b>{num(t)}</b> ({gain:+.1f} نقطة · {rr:+.2f}R)")
+    if plan.get("why"):
+        lines += ["", f"<i>{esc(plan['why'])}</i>"]
+    return "\n".join(lines)
+
+
 def _plan_alert_card(plan: dict, p: dict, fired: dict, vol: dict | None = None) -> str:
     """The card for a scenario that TRIGGERED under alert-only mode.
 
@@ -10128,6 +10280,70 @@ def plans_watch(seen: dict) -> dict | None:
     return None
 
 
+LIVE_WATCH_S = float(os.environ.get("DESK_LIVE_WATCH_S", "20") or "20")
+# How much of the break must be held for the FAST verdict to call it real.
+# A break that only just cleared the level is the one that snaps back, so the
+# live read asks for a margin before it uses the word "حقيقي".
+LIVE_REAL_MULT = float(os.environ.get("DESK_LIVE_REAL_ATR", "0.35") or "0.35")
+
+def _plan_hit(plan: dict, bar: dict, atr15: float | None) -> dict | None:
+    """Does THIS bar -- closed or still forming -- prove the plan's event?
+
+    `plans_watch` reads only the last CLOSED bar, which is why a break is
+    announced at the frame boundary and not when it happens. This is the same
+    test applied to the bar as it stands now, so the owner hears about it within
+    one poll instead of up to fifteen minutes later.
+
+    It is deliberately a SEPARATE, PURE function: detection on a live bar must
+    never change what the closed-bar path decides, because that path is the one
+    a trade is priced from. Two callers, one rule.
+
+    Returns None when the bar does not prove the event, else a dict with the
+    event and -- for a break -- an honest `verdict` on whether it looks real:
+
+      {"kind", "close", "bar", "verdict", "why"}
+      verdict: "real" | "suspect" | "unknown" (None for a reject)
+
+    The verdict is a MEASUREMENT, never a prediction: how far past the level the
+    bar has travelled, in 15m ATRs. A break barely through the level is the one
+    that fails, so it is called suspect and the card says so instead of implying
+    a confirmation the tape has not given.
+    """
+    lvl = plan["level"]
+    long_side = plan["direction"] == "long"
+    close = float(bar["close"])
+    high = float(bar["high"])
+    low = float(bar["low"])
+    d = 1 if long_side else -1
+    if plan["kind"] == "break":
+        through = (close >= lvl + PLAN_EPS_PTS if long_side
+                   else close <= lvl - PLAN_EPS_PTS)
+        if not through:
+            return None
+        past = (close - lvl) * d
+        verdict, why = "unknown", ""
+        if atr15 and atr15 > 0:
+            need = LIVE_REAL_MULT * atr15
+            if past >= need:
+                verdict = "real"
+                why = f"تجاوز المستوى {past:.1f} نقطة ({past / atr15:.2f}× تقلّب 15د)"
+            else:
+                verdict = "suspect"
+                why = (f"بس {past:.1f} نقطة تحت المستوى — أقل من "
+                       f"{need:.1f} المطلوبة ({LIVE_REAL_MULT:.2f}× التقلّب)")
+        return {"kind": "break", "close": close, "bar": bar,
+                "verdict": verdict, "why": why}
+    # reject: a wick past the level, closed back on the origin side
+    through = (low <= lvl - PLAN_EPS_PTS if long_side
+               else high >= lvl + PLAN_EPS_PTS) and (
+        close >= lvl + PLAN_EPS_PTS if long_side
+        else close <= lvl - PLAN_EPS_PTS)
+    if not through:
+        return None
+    return {"kind": "reject", "close": close, "bar": bar,
+            "verdict": None, "why": ""}
+
+
 def _plan_sized(plan: dict, close: float) -> dict:
     """Price a fired plan, honouring a stop the owner pinned to his own thesis.
 
@@ -10200,6 +10416,121 @@ def _take_plan(tg: Telegram, allow: set[str], fired: dict) -> None:
     row = next(x for x in all_trades() if x["id"] == tid)
     for c in _public_chats(allow):
         tg.send(c, _plan_open_card(plan, p, row, fired.get("vol")), menu_reply_kb(c))
+
+
+def _live_scan(tg: Telegram, allow: set[str], seen: dict) -> int:
+    """One fast pass over the armed plans, reading the bar AS IT IS NOW.
+
+    The owner's ask, in his words: "يضل مراقب الشمعات بشكل لحظي مشان بس تحقق
+    شرط يخبرني فورا مو يطول" -- watch the candles live, and speak the moment a
+    condition is met instead of after the frame closes.
+
+    Two events, and they are deliberately different:
+
+      fast      -- the forming bar proves the event. Sent once per approach,
+                   marked as provisional with a verdict, because a live bar can
+                   repaint.
+      confirmed -- the same bar CLOSED proving it. Sent once, and it is the
+                   only one a trade should be based on.
+
+    The latch is `seen["live"]`, keyed per plan and per stage, and cleared when
+    price returns to the origin side -- so a level re-tested tomorrow speaks
+    again, while a level crossed once never spams. `plans_watch` keeps its own
+    latch and its own (closed-bar) truth: this function never writes to it, so
+    the trade path can never be moved by a live read.
+
+    Returns the number of messages sent (0 when nothing happened), so a test can
+    assert on it without a network.
+    """
+    plans = PLANS
+    if not plans:
+        return 0
+    # NOT read_market(): that reads all six frames to build a trend, and this
+    # watch needs one price and one candle frame. Six frames every 20 seconds
+    # would be 18 requests a minute against a free feed for information it
+    # throws away -- and the rate limit it burns is the desk's own.
+    try:
+        q = quote()
+    except Exception:  # noqa: BLE001 - a watch must never kill the loop
+        return 0
+    if not market_open(q):
+        return 0
+    live = float(q.get("mid") or q.get("last") or 0)
+    try:
+        b = bars(CONFIRM_TF, 300)
+    except Exception:  # noqa: BLE001
+        return 0
+    if len(b) < 3:
+        return 0
+    last = b[-1]
+    if live <= 0:
+        return 0
+    atr15 = None
+    try:
+        atr15 = atr(closed(b, CONFIRM_TF))
+    except Exception:  # noqa: BLE001
+        atr15 = None
+    forming = bool(last.get("isOpen"))
+    latched: dict = seen.setdefault("live", {})
+    sent = 0
+    for plan in plans:
+        key = plan["id"]
+        lvl = plan["level"]
+        long_side = plan["direction"] == "long"
+        back = (live <= lvl - PLAN_EPS_PTS if long_side
+                else live >= lvl + PLAN_EPS_PTS)
+        hit = _plan_hit(plan, last, atr15)
+        if hit is None:
+            if back:
+                latched.pop(f"{key}:fast", None)
+                latched.pop(f"{key}:conf", None)
+            continue
+        if _plan_entry_spent(plan, float(hit["close"])):
+            continue                     # the market already left this level
+        stage = "fast" if forming else "confirmed"
+        lkey = f"{key}:{'fast' if forming else 'conf'}"
+        if latched.get(lkey):
+            continue
+        latched[lkey] = True
+        p = _plan_sized(plan, float(hit["close"]))
+        p["up"], p["dn"] = 0, 0
+        p["strong"] = False
+        p["r15"] = None
+        card = _live_plan_card(plan, p, hit, stage)
+        for c in _desk_chats(allow):
+            tg.send(c, card, menu_reply_kb(c))
+            sent += 1
+    return sent
+
+
+def live_watch_loop(tg: Telegram, allow: set[str],
+                    stop: threading.Event | None = None,
+                    every_s: float | None = None) -> None:
+    """Poll the armed plans every few seconds so a trigger is heard at once.
+
+    Kept OUT of `desk_loop` on purpose: the desk cycle is a two-minute decision
+    loop that also settles trades and narrates the book, and putting a 20-second
+    read inside it would either slow the decision or make the desk read the tape
+    six times per cycle for nothing. One job per thread.
+
+    The interval is bounded below at 10s: every pass costs one quote read and at
+    most one candle read (the candles are cached for a few seconds), and the
+    free quote feed is not a firehose. A tighter loop would not see a new price
+    -- it would only see the same one and spend the rate limit that the desk
+    itself needs.
+    """
+    step = float(every_s if every_s is not None else LIVE_WATCH_S)
+    step = max(10.0, step)
+    seen: dict = {}
+    while not (stop and stop.is_set()):
+        try:
+            _live_scan(tg, allow, seen)
+        except Exception as exc:  # noqa: BLE001 - the watch must not die
+            print("live_watch:", exc, flush=True)
+        if stop is not None:
+            stop.wait(step)
+        else:
+            time.sleep(step)
 
 
 def _plan_status(plan: dict, live: float, res: list[float],
@@ -10353,6 +10684,328 @@ def _ladder_survives(plan: dict, level: float) -> bool:
         return False
     best = max(abs(t - level) for t in ahead)
     return best / risk >= MIN_RR
+
+
+def _vol_node_pct(b: list[dict], level: float, tol: float,
+                  bins: int = 60) -> float:
+    """What share of the window's volume traded at `level` (within `tol`).
+
+    A price where the market did a lot of business is a price it cares about:
+    that is the one measurement in this file that says "people traded here"
+    rather than "the line touches here". Built from the same 1h frame the
+    levels come from, so the two never disagree about the window.
+    """
+    if not b:
+        return 0.0
+    lo = min(x["low"] for x in b)
+    hi = max(x["high"] for x in b)
+    if hi <= lo:
+        return 0.0
+    step = (hi - lo) / bins
+    prof: dict[int, float] = {}
+    for x in b:
+        mid = (x["high"] + x["low"] + x["close"]) / 3.0
+        i = int((mid - lo) / step)
+        prof[i] = prof.get(i, 0.0) + float(x.get("tickVolume") or 0)
+    total = sum(prof.values())
+    if total <= 0:
+        return 0.0
+    span = max(1, round(tol / step))
+    centre = int((level - lo) / step)
+    got = sum(prof.get(i, 0.0) for i in range(centre - span, centre + span + 1))
+    return 100.0 * got / total
+
+
+def _level_score(level: float, b: list[dict], tol: float,
+                 emas: list[float | None]) -> dict:
+    """How strong is this price? One number, from four honest measurements.
+
+    The owner's own standard, which he stated as the reason he wanted a table at
+    all: "المستوى ما بيصير قوي إلا بـ3 لمسات + حجم + التقاء متوسطات". So the
+    score is exactly those, plus how far the level sits from the live price in
+    ATRs -- a level the price is already sitting on is not a scenario, it is the
+    present.
+
+    Every term is capped, so no single reading can carry a level on its own: a
+    hundred touches on a dead price still cannot outscore a confluence.
+
+    Returns {"score", "touches", "vol_pct", "emas", "atr_dist"} -- the parts are
+    kept because the CARD must explain the number, never just assert it.
+    """
+    touches = _touches(level, b, tol)
+    vol_pct = _vol_node_pct(b, level, tol)
+    near = [e for e in emas if e is not None and abs(e - level) <= tol]
+    atr_1h = atr(b)
+    dist = (abs(level - b[-1]["close"]) / atr_1h) if atr_1h else None
+    score = (min(touches, 8) * 1.5 + min(vol_pct, 6.0) * 1.2 + len(near) * 2.0)
+    return {"score": round(score, 1), "touches": touches,
+            "vol_pct": round(vol_pct, 2), "emas": len(near),
+            "atr_dist": dist}
+
+
+def _auto_plan_for(level: float, kind: str, direction: str,
+                   b: list[dict], res: list[float], sup: list[float],
+                   tol: float, atr15: float | None = None) -> dict | None:
+    """Turn ONE strong level into a scenario, or refuse and say nothing.
+
+    THE STOP. The first version put the stop on the next structural level, and
+    that rule produced nothing usable: in a market where levels cluster, the next
+    level is either 6 points away (inside one candle) or 28 (four times the
+    owner's money window). Neither is a stop. So the rule is the one a breakout
+    trader actually uses: the idea is WRONG when price comes back THROUGH the
+    level, so the stop sits just beyond it by a buffer that clears the noise.
+
+      buffer = max(1.0 x ATR(15m), MIN_RISK)   -- never inside one candle
+      capped at MAX_RISK                       -- never more than he will pay
+
+    A structural level is used instead when one happens to sit inside that same
+    band, because then the stop is both meaningful AND affordable. Otherwise the
+    buffer stands: "the breakout failed" is a complete reason on its own.
+
+    The ladder comes from `_target_ladder`, the same producer every card reads,
+    so a generated scenario and a hand-written one are priced identically.
+
+    Returns None when the geometry does not earn a trade: the volatility is too
+    wide for the money window at all, or the ladder cannot clear MIN_RR. A
+    scenario that cannot clear it is not a scenario -- it is a coin flip with a
+    label, and arming it would train the owner to ignore the desk.
+    """
+    d = 1 if direction == "long" else -1
+    noise = 1.0 * (atr15 or 0.0)
+    buffer = max(noise, AUTO_PLANS_MIN_RISK)
+    if buffer > AUTO_PLANS_MAX_RISK:
+        # The market's own noise exceeds what he is willing to risk: every stop
+        # that could survive would break his rule. Say nothing rather than hand
+        # him a scenario he must refuse.
+        return None
+    # Structural candidates on the LOSING side, inside the affordable band.
+    if direction == "long":
+        struct = sorted((x for x in sup if x < level), key=lambda x: level - x)
+    else:
+        struct = sorted((x for x in res if x > level), key=lambda x: x - level)
+    risk = buffer
+    for s in struct:
+        dist = abs(s - level)
+        if buffer <= dist <= AUTO_PLANS_MAX_RISK:
+            risk = dist
+            break
+    stop = level - d * risk
+    first_gain = risk * POINT_VALUE * TARGET_RR
+    rungs = _target_ladder(direction, level, stop, res, sup, first_gain)
+    # A generated ladder is CAPPED at a reachable R. `_target_ladder` is built
+    # for a card that shows the upside plan, and it will happily run to $70 of
+    # upside against an $8 risk -- an 8R "target" that is really just the last
+    # level on the chart. A scenario is only worth arming if its FIRST rungs are
+    # reachable, so the ladder is trimmed to AUTO_PLANS_MAX_R, and rung 1 (the
+    # graded target, risk x TARGET_RR) always survives.
+    keep: list[dict] = []
+    for r in rungs:
+        rr = abs(r["level"] - level) / risk
+        if rr <= AUTO_PLANS_MAX_R or not keep:
+            keep.append(r)
+        else:
+            break
+    rungs = keep
+    targets = [round(r["level"], 2) for r in rungs] if rungs else []
+    if not targets:
+        return None
+    best = max(abs(t - level) for t in targets)
+    if best / risk < MIN_RR:
+        return None                       # the ladder cannot pay for the risk
+    return {
+        "id": f"{AUTO_ID_PREFIX}{kind}-{direction}-{round(level, 2)}",
+        "kind": kind, "level": round(level, 2), "direction": direction,
+        "targets": targets, "stop": round(stop, 2),
+        "label": f"{'كسر' if kind == 'break' else 'ارتداد'} "
+                 f"{'فوق' if direction == 'long' else 'تحت'} {num(level)}",
+        "conf": "", "size": "",
+        "why": "",                        # filled by the caller, which has the score
+        "auto": True,
+    }
+
+
+def auto_plans(m: dict | None = None, keep: int | None = None) -> list[dict]:
+    """Decide the desk's OWN scenarios from the tape, or none at all.
+
+    The owner asked for this in his words: "خلي البوت يقرر بدالي ويحط
+    سيناريوهات، المهم يكون شغلو دقيق واحترافي وصحيح". The honest way to do that
+    is not to invent levels -- it is to take the levels the market has already
+    proved (the same `_levels`/`_zones` the map draws) and arm the few that are
+    strong enough, with a stop derived from structure and a ladder derived from
+    the levels ahead.
+
+    THREE refusals, because "accurate" was the requirement and each of these is a
+    way a generator becomes a noise machine:
+
+      * a level below AUTO_PLANS_MIN_SCORE is not armed -- weak levels are how a
+        bot earns a reputation for crying wolf;
+      * a level within PLAN_EPS_PTS of the live price is not armed -- price is
+        already there, so the "break" already happened;
+      * a level another plan (of any author) already watches is not armed twice.
+
+    The owner's own plans are READ, never written: they are not counted against
+    the cap and never evicted. That is the difference between a desk that helps
+    and a desk that quietly replaces his work.
+
+    Returns the list of scenarios it would arm -- pure, so a test can pin every
+    refusal without a network.
+    """
+    if not AUTO_PLANS:
+        return []
+    try:
+        m = m or read_market()
+    except Exception:  # noqa: BLE001 - a generator must never kill the desk
+        return []
+    live = float((m or {}).get("live") or 0)
+    if live <= 0:
+        return []
+    try:
+        b = bars("1h", 300)
+        res, sup = _levels(live)
+    except Exception:  # noqa: BLE001 - a generator must never kill the desk
+        return []
+    if len(b) < 30:
+        return []
+    tol = max(1.0, (atr(b) or 1.0) * 0.25)
+    # The 15m ATR is the noise a stop has to clear: it is the frame the events
+    # fire on, so its candle is the one that would take a tight stop out.
+    try:
+        atr15 = atr(closed(bars(CONFIRM_TF, 300), CONFIRM_TF))
+    except Exception:  # noqa: BLE001
+        atr15 = None
+    closes = [x["close"] for x in b]
+    emas = [ema(closes, n) for n in (20, 50, 100)]
+    # Only the OWNER's plans block a level. The desk's own previous scenarios do
+    # not: they are about to be replaced by this very read, so letting them
+    # reserve their levels would freeze the generator on its first output for
+    # ever -- every later read would find every candidate "already taken".
+    taken = [float(p["level"]) for p in PLANS if not _is_auto(p)]
+    cap = AUTO_PLANS_MAX if keep is None else keep
+
+    # Every candidate on both sides, strongest first. A resistance above can be
+    # broken (long) or rejected (short); a support below is the mirror.
+    cands: list[tuple[float, str, str]] = []
+    for lv in res:
+        cands.append((lv, "break", "long"))
+        cands.append((lv, "reject", "short"))
+    for lv in sup:
+        cands.append((lv, "break", "short"))
+        cands.append((lv, "reject", "long"))
+
+    out: list[dict] = []
+    atr_1h = atr(b)
+    for lv, kind, direction in cands:
+        if len(out) >= cap:
+            break
+        if abs(lv - live) <= PLAN_EPS_PTS:
+            continue                      # price is already here
+        # Reachability: a level five ATRs away cannot be traded this session, so
+        # arming it would fill the book with scenarios that never trigger. The
+        # same measure `STALE_ATR` uses to call a plan stale.
+        if atr_1h and abs(lv - live) / atr_1h > AUTO_PLANS_MAX_ATR:
+            continue
+        # The OWNER's zone, not just his exact number. `PLAN_EPS_PTS` is the
+        # few points that separate "closed through the level" from "closed at
+        # it"; it is far too tight to separate two SCENARIOS. Live case: he
+        # holds a reject-short at 3,716.37 and the generator armed a
+        # reject-short at 3,711.87 -- 4.5 points, the same trade stated twice,
+        # and it passed the old check. The unit that matters is the candle, so
+        # the separation is the same one used against the desk's own rows.
+        conflict_tol = max(PLAN_EPS_PTS, tol, atr15 or 0.0)
+        if any(abs(lv - t) <= conflict_tol for t in taken):
+            continue                      # the owner already watches this zone
+        st = _level_score(lv, b, tol, emas)
+        if st["score"] < AUTO_PLANS_MIN_SCORE:
+            continue
+        # ONE scenario per level, never two. A break-long and a reject-short on
+        # the same resistance are the same bet at the same price: whichever fires
+        # first, the other is immediately wrong -- and the owner would read two
+        # opposing instructions about one line. The FIRST candidate wins, and the
+        # candidate order (break-long before reject-short) is the desk's standing
+        # preference: a break is continuation, and continuation is what a level
+        # strong enough to earn a scenario usually delivers.
+        #
+        # A MINIMUM SEPARATION also applies: two levels a few points apart are
+        # one level seen twice, and arming both would fire two identical alerts
+        # seconds apart. The gap is a quarter ATR, the same tolerance that
+        # decides whether two pivots are one zone.
+        if any(abs(lv - float(p["level"])) <= max(PLAN_EPS_PTS, tol) for p in out):
+            continue
+        plan = _auto_plan_for(lv, kind, direction, b, res, sup, tol,
+                              atr15)
+        if plan is None:
+            continue
+        # Never arm a scenario that bets the OTHER way near a plan the owner
+        # already wrote. Live case: he holds a reject-SHORT at 3,711.87 and the
+        # generator wanted a break-LONG at 3,716.37 -- 4.5 points apart. The
+        # plain level check passes (4.5 > PLAN_EPS_PTS) and the quarter-ATR zone
+        # check passes too (4.5 > 4.0), so he would be told to sell and buy
+        # within one candle of each other.
+        #
+        # The unit that matters here is the 15m candle: within one candle's
+        # range, a buy and a sell are not two scenarios, they are one decision
+        # stated twice. `_plan_taken_by` is the existing conflict rule; it is
+        # handed that wider tolerance rather than a second copy of the logic.
+        if _plan_taken_by(plan, list(PLANS), lv, conflict_tol):
+            continue
+        plan["why"] = (f"تقييم {st['score']:.1f} · {st['touches']} لمسة · "
+                       f"حجم {st['vol_pct']:.1f}% · {st['emas']} متوسط")
+        out.append(plan)
+        taken.append(lv)
+    # Strongest first, so the cap keeps the best ones rather than the nearest;
+    # ties broken by distance from the price, so the card reads in the order the
+    # market would reach them.
+    out.sort(key=lambda p: (-_level_score(float(p["level"]), b, tol, emas)["score"],
+                            abs(float(p["level"]) - live)))
+    return out[:cap]
+
+
+def refresh_auto_plans(m: dict | None = None) -> list[dict]:
+    """Replace the desk's OWN scenarios with a fresh read, and say what changed.
+
+    Only the `auto-` plans are touched: the owner's are copied across untouched
+    and in their original order. A regeneration that produced nothing leaves the
+    current ones in place rather than disarming the desk on one bad read -- a
+    data gap must never be the reason there is nothing watching.
+
+    Returns the plans it ADDED (so the caller can name them). An unchanged read
+    returns [] and writes nothing, which is what keeps the chat quiet.
+    """
+    if not AUTO_PLANS:
+        return []
+    fresh = auto_plans(m)
+    if not fresh:
+        return []
+    owned = [p for p in PLANS if not _is_auto(p)]
+    old = [p for p in PLANS if _is_auto(p)]
+    old_key = sorted((p["kind"], p["direction"], round(float(p["level"]), 2))
+                     for p in old)
+    new_key = sorted((p["kind"], p["direction"], round(float(p["level"]), 2))
+                     for p in fresh)
+    if old_key == new_key:
+        return []                         # same scenarios: say nothing
+    save_plans(list(owned) + list(fresh))
+    globals()["PLANS"] = tuple(list(owned) + list(fresh))
+    return [p for p in fresh
+            if (p["kind"], p["direction"], round(float(p["level"]), 2))
+            not in set(old_key)]
+
+
+def _auto_plans_msg(made: list[dict], live: float) -> str:
+    """Name the scenarios the desk armed, with the evidence for each."""
+    lines = ["🧠 <b>حطّيت سيناريوهات من قراءتي للسوق</b>", ""]
+    for p in made:
+        d = "🟢 شراء" if p["direction"] == "long" else "🔴 بيع"
+        kind = "كسر" if p["kind"] == "break" else "ارتداد"
+        lines.append(f"{d} — {kind} عند <b>{num(p['level'])}</b>")
+        lines.append(f"   🛑 الوقف {num(p['stop'])} · "
+                     f"🎯 {num(p['targets'][0])}")
+        if p.get("why"):
+            lines.append(f"   <i>{esc(p['why'])}</i>")
+        lines.append("")
+    lines.append(f"<i>السعر {num(live)} · هدول سيناريوهاتي أنا، "
+                 "ما لمست سيناريوهاتك.</i>")
+    return "\n".join(lines)
 
 
 def refresh_plans(m: dict | None = None,
@@ -11108,6 +11761,16 @@ def desk_tick(tg: Telegram, allow: set[str], seen: dict) -> None:
             live = fired["live"] if fired else (read_market().get("live") or 0)
             for c in _desk_chats(allow):
                 tg.send(c, _refresh_msg(moved, live))
+        # The desk's OWN scenarios. Runs AFTER refresh_plans so a plan it just
+        # moved is not regenerated in the same cycle, and after `plans_watch` so
+        # a plan that just fired is never replaced out from under its trade.
+        # `refresh_auto_plans` returns only the NEW scenarios, so an unchanged
+        # read sends nothing -- the owner asked to speak only on change.
+        added = refresh_auto_plans()
+        if added and _auto_plans_msg_due(seen, time.time()):
+            live = read_market().get("live") or 0
+            for c in _desk_chats(allow):
+                tg.send(c, _auto_plans_msg(added, live))
     # PLANS-ONLY: the book now closes here. Everything below is the engine
     # taking its OWN trades -- the day cap announcement, the rest clock, the
     # pullback parking, the immediate entry with its pre-trade note. The owner
@@ -11209,6 +11872,25 @@ def desk_loop(tg: Telegram, allow: set[str], every_min: int = 2,
         except Exception as exc:  # noqa: BLE001 - the desk must not die mid-cycle
             print("desk_loop:", exc, flush=True)
         time.sleep(max(30, every_min * 60))
+
+
+def _auto_plans_msg_due(seen: dict, now: float) -> bool:
+    """May the desk announce its own scenarios this cycle? Pure, so a test can
+    pin the rule without a clock.
+
+    The BOOK is refreshed on every cycle regardless -- a scenario the tape has
+    left is re-pointed whether or not a word goes out. This gate is only about
+    the message, because "تحديث حسب السوق" asked for fresh scenarios, not for a
+    running commentary on them.
+    """
+    last = seen.get("auto_plans_msg_at")
+    if last is None:
+        seen["auto_plans_msg_at"] = now
+        return True
+    if now - float(last) < AUTO_PLANS_MSG_MIN * 60:
+        return False
+    seen["auto_plans_msg_at"] = now
+    return True
 
 
 def _ayzr_plan_due(elapsed_s: float, moved: float, atr: float | None) -> bool:
@@ -11354,6 +12036,11 @@ def start_desk(tg: Telegram, stop: threading.Event | None = None,
     jobs: list[tuple[str, Callable[..., None], tuple]] = [
         ("desk", desk_loop, (tg, allow, 2, stop)),
         ("backup", backup_loop, (tg, 60, stop))]
+    if PLANS:
+        # The fast watch only exists when there is something to watch. It reads
+        # the FORMING bar, so it hears a trigger in seconds instead of at the
+        # frame boundary -- the owner's "بس تحقق شرط يخبرني فورا".
+        jobs.append(("live_watch", live_watch_loop, (tg, allow, stop)))
     if AYZR_PLAN_PUSH:
         jobs.append(("ayzr_plan", ayzr_plan_loop, (tg, stop)))
     threads: list[threading.Thread] = []
