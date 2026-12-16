@@ -1850,3 +1850,30 @@ Detail for all of these lives in `MARKETDESK.md`; the daily log is `2026-11-02.m
   Rule, now twice-learned: **a feature that writes a file needs the PATH
   isolated in `setUpModule`, not just the module globals.**
 - **ruff baseline is 44, not 16** (AGENTS.md corrected); mypy 3. 696 tests.
+
+## MarketDesk — "$1 stop" is impossible here; watch points are the alert system (2026-12-16)
+
+- ⭐ **A "$1 stop" on this account means a ONE-POINT stop, and that is a 74% loss
+  rate.** $200 at 0.01 lots → `POINT_VALUE = $1/pt`. Simulated 237 real 5m bars:
+  a 1-pt stop is hit inside ONE 5m bar **74.3%** of the time (15m: 80.1%); every
+  one of the last 200 5m bars moved >1 pt; spread alone is 14% of it. **Answer
+  with the $1 as RISK, stop at structure**: 5.4pt scalp / 9pt intraday / 17.5pt
+  swing = $5.4 / $9 / $17.5. Only ~9pt sits inside the $8-12 window. Refusing to
+  print 1-point numbers is the correct, honest deliverable.
+- ⭐ **Never promise a local background monitor on this sandbox — it gets reaped.**
+  A `nohup` level monitor logged correctly then died silently, no traceback.
+- ⭐ **The durable alert path is the desk's own WATCH POINTS on Render.**
+  `watch_points_watch()` runs in `desk_tick()` every 2 min and is **NOT gated by
+  `CONFIRM_ONLY`** (entry_watch/levels_watch are). Owner types `راقب 3653.54
+  مقاومة` / `راقب 3613.58 دعم` / `شيل <px>` / `نقاطي` — owner-only, fires inside
+  `WATCH_POINT_NEAR = 1.5` pts, **one-shot per approach** (latch clears at 6 pts),
+  and goes to `_backup_chat()` = the owner alone.
+- **The agent cannot arm them**: the live `data/` lives in the Render container and
+  app.py exposes no watch-point endpoint. Give the owner the exact commands to
+  paste — say so plainly instead of implying it was set up.
+- ⚠ **A watch-point alert prints the desk's default SHORT plan (9-pt stop, R 2.2)
+  regardless of the level's real direction.** Tell the owner to take direction from
+  the analysis, not from the alert's numbers.
+- ⚠ **Low 4h ADX beside a high 1h ADX = a NEW move, not an absent one.** On
+  2026-12-16 1h ADX ran 21.8→39.2 while 4h read 10.5; the 4h was simply lagging
+  three fresh down bars. Do not read the 4h number as "no trend".
