@@ -1,3 +1,18 @@
+## MarketDesk — access is a DENY list (2026-11-17)
+
+- ⭐ **Removing a chat needs a DENY list, not a shorter SEED_CHATS.** Five paths
+  hand access back: the seed, `data/allow.json`, the pinned backup's `allow`
+  (replayed EVERY boot -- free Render has no disk), `handle()` which subscribed
+  any stranger who messaged, and `DESK_BACKUP_CHAT`. `DENY_CHATS` is subtracted
+  in `_allowed()`, and every grant path funnels through it.
+- ⭐ **`AUTO_ADD` defaults OFF.** The owner manages the roll from the chat:
+  «شيل مشترك 123» / «ضيف مشترك 123». Parse it BEFORE `parse_watch_command` --
+  «شيل مشترك …» otherwise reads the id as a price and drops a level.
+- ⚠️ A new persisted file that must survive a restart needs THREE things: the
+  path filtered on read, an entry in `_dump_journal`, AND its mtime in
+  `backup_loop`'s stamp -- `deny.json` was missing the stamp and a removal
+  never reached the pin.
+
 ## MarketDesk — a plan refresh must not destroy the plan (2026-11-17)
 
 - ⭐ **A plan's targets are PRICES that MEAN DISTANCES from the level.** Moving B
