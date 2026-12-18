@@ -35,6 +35,15 @@ services:
       # any sends ONE alert carrying the trade. Extend with a comma list.
       - key: DESK_WATCH_LEVELS
         value: "4080,4035,4005"
+      # Only the owner. A stranger who messages the bot is refused instead of
+      # being added and handed every trade -- that was the old default.
+      - key: DESK_AUTO_ADD
+        value: "0"
+      # Chats thrown off the bot. Subtracted on every read, so the allow file
+      # and the pinned backup (replayed on each boot, since free Render has no
+      # disk) cannot hand access back.
+      - key: DESK_DENY_CHATS
+        value: "8545528489"
       # The news card pulls fresh headlines from Google News (keyless RSS),
       # ARABIC by default (queries: سعر الذهب / الفيدرالي / التضخم / الدولار;
       # feed locale ar / SA), cached 5 minutes. INFORMATION ONLY -- it never

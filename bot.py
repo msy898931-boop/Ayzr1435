@@ -43,6 +43,10 @@ DB_PATH = DATA / "journal.db"
 # restart does not lose the levels the owner is watching.
 STICKY_PATH = DATA / "levels_seen.json"
 ALLOW_PATH = DATA / "allow.json"
+# The chats thrown off the bot, persisted. The env seed only names the first
+# ones; a removal the owner makes from the chat is written here so it outlives
+# a restart (see DENY_CHATS and _load_deny).
+DENY_PATH = DATA / "deny.json"
 OFFSET_PATH = DATA / "offset.json"
 # The owner's gate choice, made from the Telegram panel. Kept on disk AND
 # carried in the pinned backup, so it outlives a Render restart.
@@ -77,10 +81,27 @@ SEAT_CAP = int(os.environ.get("DESK_SEAT_CAP", "50") or "50")
 # The owner's last daily-log date. Persisted so a restart cannot resend a day.
 DAILY_PATH = DATA / "daily.json"
 
-# The two people the bot serves from the start. Anyone else who sends /start is
-# added to allow.json -- the bot is private, but adding a friend must not need a
-# redeploy.
-SEED_CHATS = ["933571066", "8545528489"]
+# The people the bot serves from the start. Anyone else who sends /start is
+# added to allow.json when DESK_AUTO_ADD is on -- the bot is private, but adding
+# a friend must not need a redeploy.
+SEED_CHATS = ["933571066"]
+
+# Chats the owner has thrown off the bot. A deny list rather than just a missing
+# seed, because three separate paths hand access back: the seed list, the allow
+# file, and the pinned backup's `allow` array -- restored on every boot, since a
+# free Render plan has no disk. Subtracting this set at every read is the only
+# way "شيلو" stays true after a restart.
+DENY_CHATS = {c.strip() for c in
+              os.environ.get("DESK_DENY_CHATS", "8545528489").split(",")
+              if c.strip()}
+# The owner is never deniable, whatever the env says.
+DENY_CHATS.discard(SEED_CHATS[0])
+
+# A stranger who messages the bot is refused unless the owner opts in. The old
+# default added every newcomer and greeted him with "رح يوصلك كل شي" -- which
+# handed the owner's trades to anyone who found the bot.
+AUTO_ADD = os.environ.get("DESK_AUTO_ADD", "0").strip().lower() not in \
+    ("0", "false", "no", "off", "")
 
 # Who the owner lets see the AYZR engine and receive its scheduled plan. It is
 # the OWNER plus anyone he names -- NOT `allow`: the owner asked to give this to
@@ -7099,6 +7120,8 @@ def card_who(tg: "Telegram") -> str:
             L.append(f"       <code>{cid}</code>")
     L.append("")
     L.append("<i>كل هدول بيوصلهم نفس الشي: الصفقات والإغلاقات.</i>")
+    L.append("<i>لإضافة: «ضيف مشترك 123456789» · للإزالة: "
+             "«شيل مشترك 123456789».</i>")
     return "\n".join(L)
 
 
@@ -8462,17 +8485,86 @@ def dispatch(action: str) -> str:
 # ========================================================================
 # allow-list and the poll loop
 # ========================================================================
+def _allowed(chats) -> set[str]:
+    """The chats that actually keep access: the deny list always wins.
+
+    Every path that could grant access funnels through here -- the seed, the
+    allow file, and the pinned backup's `allow` array -- so a chat the owner
+    removed cannot come back by any of them.
+    """
+    deny = DENY_CHATS | _load_deny()
+    return {str(c) for c in chats if str(c) not in deny}
+
+
+def _load_deny() -> set[str]:
+    """The removals the owner made from the chat, persisted across restarts.
+
+    DENY_CHATS is the env seed; this file is what the owner adds to it by
+    typing "شيل 123456". Without it, a removal would last only until the next
+    deploy -- and on Render that is minutes away.
+    """
+    if DENY_PATH.exists():
+        try:
+            return {str(c) for c in json.loads(DENY_PATH.read_text())}
+        except (ValueError, OSError, TypeError):
+            pass
+    return set()
+
+
+def _save_deny(chats: set[str]) -> None:
+    chats = {str(c) for c in chats} - {SEED_CHATS[0]}
+    DENY_PATH.write_text(json.dumps(sorted(chats)))
+
+
+def remove_chat(chat: str) -> str:
+    """Take a chat off the bot for good and return the reply.
+
+    Both halves are needed: add it to the persisted deny list so no path can
+    re-grant it, and drop it from the allow file so the roll is honest now.
+    The owner can never be removed -- he would lock himself out of his own bot.
+    """
+    chat = str(chat).strip()
+    if not chat:
+        return "🤔 اكتب معرّف الشات: «شيل مشترك 123456789»."
+    if chat == SEED_CHATS[0]:
+        return "⛔ ما فيك تشيل نفسك من البوت."
+    deny = _load_deny() | {chat}
+    _save_deny(deny)
+    allow = load_allow()
+    if chat in allow:
+        save_allow(allow - {chat})
+    return (f"✅ انشال <code>{esc(chat)}</code> من البوت.\n"
+            "<i>ما رح يرجع حتى لو رستَر السيرفر أو رجعت النسخة الاحتياطية.</i>")
+
+
+def add_chat(chat: str) -> str:
+    """Let a chat back on the bot and return the reply.
+
+    The mirror of `remove_chat`: clearing the deny entry is what makes the
+    removal reversible by the owner alone, from his own chat.
+    """
+    chat = str(chat).strip()
+    if not chat:
+        return "🤔 اكتب معرّف الشات: «ضيف مشترك 123456789»."
+    if str(chat) in DENY_CHATS:
+        return ("⛔ هالمعرّف محجوب من إعدادات السيرفر.\n"
+                "شيلو من قائمة الحجب أولاً.")
+    _save_deny(_load_deny() - {chat})
+    save_allow(load_allow() | {chat})
+    return f"✅ انضاف <code>{esc(chat)}</code> عالبوت."
+
+
 def load_allow() -> set[str]:
     if ALLOW_PATH.exists():
         try:
-            return set(json.loads(ALLOW_PATH.read_text()))
-        except (ValueError, OSError):
+            return _allowed(json.loads(ALLOW_PATH.read_text()))
+        except (ValueError, OSError, TypeError):
             pass
-    return set(SEED_CHATS)
+    return _allowed(SEED_CHATS)
 
 
 def save_allow(chats: set[str]) -> None:
-    ALLOW_PATH.write_text(json.dumps(sorted(chats)))
+    ALLOW_PATH.write_text(json.dumps(sorted(_allowed(chats))))
 
 
 def load_offset() -> int | None:
@@ -8499,7 +8591,8 @@ def _backup_chat() -> str:
     the chat ids as strings and picked whichever guest happened to sort first,
     which quietly filed the journal in someone else's conversation.
     """
-    return BACKUP_CHAT or SEED_CHATS[0]
+    return BACKUP_CHAT if BACKUP_CHAT and BACKUP_CHAT not in DENY_CHATS \
+        else SEED_CHATS[0]
 
 
 def _ayzr_plan_chats() -> list[str]:
@@ -8516,7 +8609,7 @@ def _ayzr_plan_chats() -> list[str]:
     """
     out: list[str] = []
     for c in (_backup_chat(), *sorted(load_allow()), *AYZR_EXTRA_CHATS):
-        if c and c not in out:
+        if c and c not in out and str(c) not in DENY_CHATS:
             out.append(str(c))
     return out
 
@@ -8531,7 +8624,7 @@ def _desk_chats(allow: set[str]) -> list[str]:
     """
     if OWNER_ONLY:
         return [_backup_chat()]
-    return sorted(allow)
+    return sorted(_allowed(allow))
 
 
 def _public_chats(allow: set[str]) -> list[str]:
@@ -8547,7 +8640,7 @@ def _public_chats(allow: set[str]) -> list[str]:
     The owner is always included, even if the allow file was hand-edited
     without him, so he never loses his own notifications.
     """
-    out = sorted(set(allow) | {_backup_chat()})
+    out = sorted(_allowed(set(allow) | {_backup_chat()}))
     return out
 
 
@@ -8562,7 +8655,7 @@ def _alert_chats(allow: set[str]) -> list[str]:
     """
     if OWNER_ONLY:
         return [_backup_chat()]
-    return sorted(allow)
+    return sorted(_allowed(allow))
 
 
 def _push_subs() -> list:
@@ -8597,6 +8690,7 @@ def _dump_journal() -> dict:
     return {"version": 1, "symbol": SYMBOL, "saved_at": _utcnow(),
             "trades": [dict(t) for t in all_trades()],
             "allow": sorted(load_allow()),
+            "deny": sorted(_load_deny()),
             "daily": _load_daily(),
             "settings": panel_state(),
             "sticky": _sticky_load(),
@@ -8717,6 +8811,11 @@ def restore_journal(tg: Telegram) -> int:
             n += 1
         c.commit()
     allow = blob.get("allow") or []
+    # The deny list first: it is what keeps a removed chat removed, and the
+    # allow restore below goes through save_allow, which subtracts it.
+    deny = blob.get("deny") or []
+    if deny and not DENY_PATH.exists():
+        _save_deny(set(deny) | _load_deny())
     if allow and not ALLOW_PATH.exists():
         save_allow(set(allow) | set(SEED_CHATS))
     daily = blob.get("daily") or {}
@@ -8850,6 +8949,9 @@ def handle(tg: Telegram, upd: dict, allow: set[str]) -> str | None:
     if not chat:
         return None
     if chat not in allow:
+        if str(chat) in DENY_CHATS or not AUTO_ADD:
+            tg.send(chat, "⛔ هالبوت خاص. ما عندك صلاحية.")
+            return None
         allow.add(chat)
         save_allow(allow)
         tg.send(chat, "👋 أهلاً بك في مكتب التحليل — تمت إضافتك.\n"
@@ -8870,6 +8972,15 @@ def handle(tg: Telegram, upd: dict, allow: set[str]) -> str | None:
     # "نقاطي" is handled here, before the menu, so a guest's tap or word can
     # never reach it. Owner-only, exactly like the panel.
     if msg is not None and is_owner(chat):
+        # The subscriber command is checked FIRST: "شيل مشترك 123" starts with
+        # the watch-drop verb, so the watch parser would read the id as a price
+        # and drop a level instead of the chat.
+        sub = parse_sub_command(text)
+        if sub is not None:
+            verb, target = sub
+            out = remove_chat(target) if verb == "remove" else add_chat(target)
+            tg.send(chat, out, card_markup("menu", chat))
+            return "subscribers"
         cmd = parse_watch_command(text)
         if cmd is not None:
             verb, price, kind_word = cmd
@@ -11209,6 +11320,26 @@ def parse_watch_command(text: str) -> tuple[str, float, str | None] | None:
     if price is None:
         return None
     return (verb, price, kind_word)
+
+
+SUB_WORDS = ("مشترك", "المشترك", "مشتركين", "عضو", "chat", "sub")
+
+
+def parse_sub_command(text: str) -> tuple[str, str] | None:
+    """Read "شيل مشترك 123" / "ضيف مشترك 123" from the owner's message.
+
+    The word «مشترك» is what separates this from a watch point: without it
+    "شيل 123" is still a price. Pure, so a test pins it without a network.
+    """
+    parts = (text or "").strip().split()
+    if len(parts) < 3 or parts[1] not in SUB_WORDS:
+        return None
+    verb = "remove" if parts[0] in WATCH_DROP_WORDS else (
+        "add" if parts[0] in WATCH_ADD_WORDS else None)
+    if verb is None:
+        return None
+    target = parts[2].lstrip("@").strip()
+    return (verb, target) if target else None
 
 
 def _watch_points_listing(points) -> str:

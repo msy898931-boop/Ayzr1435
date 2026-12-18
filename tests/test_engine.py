@@ -64,6 +64,11 @@ def setUpModule():
     # hypothetical: a run replaced his A/B/C with a fake `A` at 3695 and a
     # generated row, and only the pinned Telegram backup could restore them.
     bot.PLANS_PATH = pathlib.Path(_STICKY_DIR) / "plans.json"
+    # The deny list is WRITTEN by "شيل مشترك 123", so a run must not touch the
+    # real data/deny.json -- a stray id there would lock a chat out of the live
+    # bot for good.
+    bot.DENY_PATH = pathlib.Path(_STICKY_DIR) / "deny.json"
+    bot.ALLOW_PATH = pathlib.Path(_STICKY_DIR) / "allow.json"
 
 
 def tearDownModule():
@@ -73,6 +78,8 @@ def tearDownModule():
     bot.DB_PATH = pathlib.Path(root) / "data" / "journal.db"
     bot.DAILY_PATH = pathlib.Path(root) / "data" / "daily.json"
     bot.PLANS_PATH = pathlib.Path(root) / "data" / "plans.json"
+    bot.DENY_PATH = pathlib.Path(root) / "data" / "deny.json"
+    bot.ALLOW_PATH = pathlib.Path(root) / "data" / "allow.json"
 
 
 def _bar(open_time, o, h, lo, c):
@@ -779,6 +786,182 @@ class EntryPointTest(unittest.TestCase):
             (bot.desk_loop, bot.backup_loop, bot.ayzr_plan_loop,
              bot.AYZR_PLAN_PUSH) = saved
         self.assertEqual(sorted(started), ["ayzr_plan", "backup", "desk"])
+
+
+class RemovedChatTest(unittest.TestCase):
+    """The owner's "شيلو، خليني بس أنا" must survive every path that could hand
+    the chat back: the seed list, a hand-edited allow file, the pinned backup
+    restored on each Render boot, and a plain message to the bot.
+
+    The deny list is the mechanism, and these tests pin it at each door.
+    """
+
+    REMOVED = "8545528489"
+    OWNER = bot.SEED_CHATS[0]
+
+    def test_the_removed_chat_is_not_seeded(self):
+        self.assertNotIn(self.REMOVED, bot.SEED_CHATS)
+        self.assertEqual(bot.SEED_CHATS, [self.OWNER])
+
+    def test_it_is_on_the_deny_list(self):
+        self.assertIn(self.REMOVED, bot.DENY_CHATS)
+
+    def test_the_owner_can_never_be_denied(self):
+        # A typo in DESK_DENY_CHATS naming the owner must not lock him out.
+        self.assertNotIn(self.OWNER, bot.DENY_CHATS)
+
+    def test_a_hand_edited_allow_file_cannot_readmit_it(self):
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        saved = bot.ALLOW_PATH
+        bot.ALLOW_PATH = tmp / "allow.json"
+        try:
+            bot.ALLOW_PATH.write_text(
+                json.dumps([self.OWNER, self.REMOVED]))
+            got = bot.load_allow()
+            self.assertIn(self.OWNER, got)
+            self.assertNotIn(self.REMOVED, got)
+        finally:
+            bot.ALLOW_PATH = saved
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_saving_never_writes_it_back(self):
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        saved = bot.ALLOW_PATH
+        bot.ALLOW_PATH = tmp / "allow.json"
+        try:
+            bot.save_allow({self.OWNER, self.REMOVED})
+            self.assertNotIn(self.REMOVED,
+                             json.loads(bot.ALLOW_PATH.read_text()))
+        finally:
+            bot.ALLOW_PATH = saved
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_the_pinned_restore_cannot_readmit_it(self):
+        """Render has no disk, so the blob's `allow` is replayed on every boot.
+        It still carries the old two-chat list; the restore must filter it."""
+        blob = json.dumps({"trades": [],
+                           "allow": [self.OWNER, self.REMOVED]})
+
+        class FakeTg:
+            def call(self, method, payload, timeout=25):
+                return {"result": {"pinned_message": {
+                    "document": {"file_name": bot.BACKUP_FILE,
+                                 "file_id": "f1"}}}}
+
+            def file_bytes(self, file_id):
+                return blob.encode()
+
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        saved = (bot.ALLOW_PATH, bot.DB_PATH)
+        bot.ALLOW_PATH = tmp / "allow.json"
+        bot.DB_PATH = tmp / "journal.db"
+        bot._init_db()
+        try:
+            bot.restore_journal(FakeTg())
+            self.assertTrue(bot.ALLOW_PATH.exists(),
+                            "no allow file written: the seed would win")
+            self.assertNotIn(self.REMOVED, bot.load_allow())
+        finally:
+            bot.ALLOW_PATH, bot.DB_PATH = saved
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_a_message_from_it_is_refused_and_adds_nothing(self):
+        tg = unittest.mock.Mock()
+        allow = {self.OWNER}
+        bot.handle(tg, {"message": {"chat": {"id": self.REMOVED},
+                                    "text": "/start"}}, allow)
+        self.assertNotIn(self.REMOVED, allow)
+        said = " ".join(str(c.args[1]) for c in tg.send.call_args_list)
+        self.assertIn("خاص", said)
+
+    def test_a_stranger_is_refused_when_auto_add_is_off(self):
+        saved = bot.AUTO_ADD
+        bot.AUTO_ADD = False
+        try:
+            tg = unittest.mock.Mock()
+            allow = {self.OWNER}
+            bot.handle(tg, {"message": {"chat": {"id": "999888777"},
+                                        "text": "/start"}}, allow)
+            self.assertNotIn("999888777", allow)
+        finally:
+            bot.AUTO_ADD = saved
+
+    def test_it_is_not_in_any_fan_out_list(self):
+        allow = {self.OWNER, self.REMOVED}
+        self.assertNotIn(self.REMOVED, bot._public_chats(allow))
+        self.assertNotIn(self.REMOVED, bot._desk_chats(allow))
+        self.assertNotIn(self.REMOVED, bot._alert_chats(allow))
+        self.assertNotIn(self.REMOVED, bot._ayzr_plan_chats())
+
+    def test_the_sub_command_is_not_read_as_a_watch_point(self):
+        # "شيل مشترك 8545528489" starts with the watch-drop verb; without the
+        # dedicated parser the id would be read as a price and a level dropped.
+        self.assertEqual(bot.parse_sub_command("شيل مشترك 8545528489"),
+                         ("remove", "8545528489"))
+        self.assertEqual(bot.parse_sub_command("ضيف مشترك 123456"),
+                         ("add", "123456"))
+        self.assertIsNone(bot.parse_sub_command("شيل 3800"))
+        self.assertIsNone(bot.parse_sub_command("راقب 3800"))
+
+    def test_the_owner_removes_a_chat_from_the_chat_and_it_persists(self):
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        saved = (bot.DENY_PATH, bot.ALLOW_PATH)
+        bot.DENY_PATH = tmp / "deny.json"
+        bot.ALLOW_PATH = tmp / "allow.json"
+        try:
+            bot.save_allow({self.OWNER, "123456"})
+            tg = unittest.mock.Mock()
+            bot.handle(tg, {"message": {"chat": {"id": self.OWNER},
+                                        "text": "شيل مشترك 123456"}},
+                       {self.OWNER, "123456"})
+            self.assertNotIn("123456", bot.load_allow())
+            self.assertIn("123456", bot._load_deny())
+            said = " ".join(str(c.args[1]) for c in tg.send.call_args_list)
+            self.assertIn("انشال", said)
+        finally:
+            bot.DENY_PATH, bot.ALLOW_PATH = saved
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_the_owner_cannot_remove_himself(self):
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        saved = bot.DENY_PATH
+        bot.DENY_PATH = tmp / "deny.json"
+        try:
+            out = bot.remove_chat(self.OWNER)
+            self.assertIn("نفسك", out)
+            self.assertNotIn(self.OWNER, bot._load_deny())
+        finally:
+            bot.DENY_PATH = saved
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_adding_a_chat_back_clears_its_deny_entry(self):
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        saved = (bot.DENY_PATH, bot.ALLOW_PATH)
+        bot.DENY_PATH = tmp / "deny.json"
+        bot.ALLOW_PATH = tmp / "allow.json"
+        try:
+            bot.remove_chat("123456")
+            self.assertNotIn("123456", bot.load_allow())
+            bot.add_chat("123456")
+            self.assertNotIn("123456", bot._load_deny())
+            self.assertIn("123456", bot.load_allow())
+        finally:
+            bot.DENY_PATH, bot.ALLOW_PATH = saved
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_a_guest_cannot_remove_anyone(self):
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        saved = bot.DENY_PATH
+        bot.DENY_PATH = tmp / "deny.json"
+        try:
+            tg = unittest.mock.Mock()
+            bot.handle(tg, {"message": {"chat": {"id": "555000111"},
+                                        "text": "شيل مشترك 933571066"}},
+                       {self.OWNER, "555000111"})
+            self.assertEqual(bot._load_deny(), set())
+        finally:
+            bot.DENY_PATH = saved
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 class LevelsWatchTest(unittest.TestCase):
@@ -2857,7 +3040,7 @@ class OpenBellTest(_DbCase):
 
         self._tick("closed")
         with FakeFeed(market="open"):
-            bot.maybe_open_bell(_Rec(), {"933571066", "8545528489"})
+            bot.maybe_open_bell(_Rec(), {"933571066", "555000111"})
         self.assertEqual(seen_chats, [bot._backup_chat()])
 
     def test_the_daily_file_only_touches_disk_on_a_real_change(self):
@@ -4370,7 +4553,7 @@ class OwnerPanelTest(unittest.TestCase):
     """
 
     OWNER = bot.SEED_CHATS[0]
-    GUEST = "8545528489"
+    GUEST = "555000111"   # a neutral guest; the removed id is pinned below
 
     def setUp(self):
         self._dir = tempfile.mkdtemp()
@@ -4459,7 +4642,7 @@ class MyReadCardTest(unittest.TestCase):
     """
 
     OWNER = bot.SEED_CHATS[0]
-    GUEST = "8545528489"
+    GUEST = "555000111"   # a neutral guest; the removed id is pinned below
 
     def _cb(self, chat, data, mid=99):
         return {"callback_query": {"id": "c1", "data": data,

@@ -41,7 +41,16 @@ BIQUOTE = "https://biquote.io"
 UA = "Mozilla/5.0 (compatible; MarketDeskBot/1.0)"
 SYMBOL = os.environ.get("DESK_SYMBOL", "XAUUSD")
 MIN_RR = 1.5
-SEED_CHATS = ["933571066", "8545528489"]
+SEED_CHATS = ["933571066"]
+
+# Mirrors bot.py: a removed chat stays removed. The deny list is subtracted on
+# every read, so the KV store, the seed and a restore cannot hand access back.
+DENY_CHATS = {c.strip() for c in
+              os.environ.get("DESK_DENY_CHATS", "8545528489").split(",")
+              if c.strip()}
+DENY_CHATS.discard(SEED_CHATS[0])
+AUTO_ADD = os.environ.get("DESK_AUTO_ADD", "0").strip().lower() not in \
+    ("0", "false", "no", "off", "")
 
 # The owner's bot, @Ayzr1324_bot. Used only as a last-resort candidate, and only
 # after getMe confirms it is that bot -- so a stale TELEGRAM_BOT_TOKEN in the
@@ -820,12 +829,16 @@ def action_for(text) -> str:
     return TEXT_ACTIONS.get(first.lower()) or TEXT_ACTIONS.get(first) or "menu"
 
 
+def _allowed(chats) -> set[str]:
+    return {str(c) for c in chats if str(c) not in DENY_CHATS}
+
+
 def load_allow() -> set[str]:
-    return set(kv_get("allow") or SEED_CHATS)
+    return _allowed(kv_get("allow") or SEED_CHATS)
 
 
 def save_allow(a: set[str]) -> None:
-    kv_set("allow", sorted(a))
+    kv_set("allow", sorted(_allowed(a)))
 
 
 def handle(tg, upd, allow, rows) -> str | None:
@@ -843,6 +856,9 @@ def handle(tg, upd, allow, rows) -> str | None:
     if not chat:
         return None
     if chat not in allow:
+        if str(chat) in DENY_CHATS or not AUTO_ADD:
+            tg.send(chat, "⛔ هالبوت خاص. ما عندك صلاحية.")
+            return None
         allow.add(chat)
         save_allow(allow)
         tg.send(chat, "👋 أهلاً بك في مكتب التحليل — تمت إضافتك.\n"
