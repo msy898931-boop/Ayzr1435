@@ -8904,7 +8904,12 @@ def backup_loop(tg: Telegram, poll_s: int = 60,
                      # a raw mtime would upload a document at that rate.
                      _plans_owner_stamp(),
                      WATCH_POINTS_PATH.stat().st_mtime
-                     if WATCH_POINTS_PATH.exists() else 0.0)
+                     if WATCH_POINTS_PATH.exists() else 0.0,
+                     # The deny list too: a removal the owner makes must reach
+                     # the pinned copy, or the next boot restores the old
+                     # `allow` without the entry that blocks it.
+                     DENY_PATH.stat().st_mtime
+                     if DENY_PATH.exists() else 0.0)
             if stamp != last:
                 if backup_journal(tg):
                     last = stamp
