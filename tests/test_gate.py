@@ -339,6 +339,143 @@ class NoPasswordTest(unittest.TestCase):
             self.fail(f"map refused with no password: {e.code}")
 
 
+class PublicPageTest(_Base):
+    """The public page: open to a stranger, and blind to the desk's own book.
+
+    The gate protects the owner's page. This page is the opposite on purpose --
+    a stranger with the link reads the market -- so the thing that must hold is
+    the OTHER direction: what the public payload does NOT contain. A plan, a
+    scenario or a watch point leaking here is a stranger reading the owner's
+    trades, which is the one thing the gate exists to prevent.
+    """
+
+    def test_the_public_page_opens_without_a_cookie(self):
+        code, _, body = self.get("/p", accept="text/html")
+        self.assertEqual(code, 200)
+        self.assertIn(b"XAUUSD", body)
+        self.assertIn(b'lang="ar"', body)
+        self.assertIn(b'dir="rtl"', body)
+
+    def test_the_public_page_is_installable_and_does_not_point_at_the_gate(self):
+        code, _, body = self.get("/p", accept="text/html")
+        self.assertEqual(code, 200)
+        self.assertIn(b"/p.webmanifest", body)
+        self.assertNotIn(b'href="/manifest.webmanifest"', body)
+        code, _, man = self.get("/p.webmanifest")
+        self.assertEqual(code, 200)
+        blob = json.loads(man)
+        self.assertEqual(blob["start_url"], "/p")
+        self.assertEqual(blob["display"], "standalone")
+
+    def test_the_public_payload_carries_no_trade_and_no_scenario(self):
+        """Feed public_json() a payload that HAS everything, and prove none of
+        the desk's own book survives the cut."""
+        full = {
+            "symbol": "XAUUSD", "live": 3656.9, "state": "open",
+            "dayDiffPercent": -0.91, "dayHigh": 3712.7, "dayLow": 3627.5,
+            "spread": 0.14,
+            "trends": {"1d": -1}, "rsis": {"1d": 44.0},
+            "atrs": {"1d": 89.4}, "emas": {"1d": {"e20": 3710.3, "e50": 3819.7}},
+            "res": [3661.25], "sup": [3654.45],
+            "plan": {"side": "short", "entry": 3653.95, "stop": 3661.95},
+            "plan_side": "short", "scenarios": [{"side": "long"}],
+            "armed": [{"trigger": 3664.0}], "best_trade": {"side": "short"},
+            "insights": [{"text": "دايفرجنس"}], "news": [{"title": "x"}],
+            "watch_points": [[3650.0, "k"]], "triple_zones": {},
+            "report": {"bias": "مائل للهبوط", "bullets": ["a"], "structure": "ب",
+                       "plan": {"side": "short"}, "lines": ["x"],
+                       "read": "y", "days": [], "gap_lines": []},
+        }
+        old = app.desk.map_payload
+        app.desk.map_payload = lambda: full          # noqa: ARG005
+        app._MAP_CACHE["at"], app._MAP_CACHE["body"] = 0.0, b""
+        app._PUBLIC_CACHE["at"], app._PUBLIC_CACHE["body"] = 0.0, b""
+        try:
+            body = json.loads(app.public_json().decode())
+        finally:
+            app.desk.map_payload = old
+            app._MAP_CACHE["at"], app._MAP_CACHE["body"] = 0.0, b""
+            app._PUBLIC_CACHE["at"], app._PUBLIC_CACHE["body"] = 0.0, b""
+
+        self.assertNotIn("plan", body)
+        self.assertNotIn("scenarios", body)
+        self.assertNotIn("armed", body)
+        self.assertNotIn("best_trade", body)
+        self.assertNotIn("insights", body)
+        self.assertNotIn("watch_points", body)
+        self.assertNotIn("plan", body["report"])
+        self.assertNotIn("lines", body["report"])
+        self.assertNotIn("read", body["report"])
+        # ...and the numbers a stranger IS meant to see survive.
+        self.assertEqual(body["live"], 3656.9)
+        self.assertEqual(body["res"], [3661.25])
+        self.assertEqual(body["report"]["bias"], "مائل للهبوط")
+
+    def test_the_public_payload_only_ever_carries_whitelisted_keys(self):
+        full = {k: 1 for k in app.PUBLIC_MAP_KEYS}
+        full["report"] = {k: 1 for k in app.PUBLIC_REPORT_KEYS}
+        full["something_new"] = {"secret": 1}
+        full["report"]["something_else"] = 2
+        old = app.desk.map_payload
+        app.desk.map_payload = lambda: full          # noqa: ARG005
+        app._MAP_CACHE["at"], app._MAP_CACHE["body"] = 0.0, b""
+        app._PUBLIC_CACHE["at"], app._PUBLIC_CACHE["body"] = 0.0, b""
+        try:
+            body = json.loads(app.public_json().decode())
+        finally:
+            app.desk.map_payload = old
+            app._MAP_CACHE["at"], app._MAP_CACHE["body"] = 0.0, b""
+            app._PUBLIC_CACHE["at"], app._PUBLIC_CACHE["body"] = 0.0, b""
+
+        self.assertEqual(set(body), set(app.PUBLIC_MAP_KEYS) | {"report"})
+        self.assertEqual(set(body["report"]), set(app.PUBLIC_REPORT_KEYS))
+
+    def test_the_owner_page_still_needs_the_cookie(self):
+        """Opening the public page must not have opened the desk's page with it."""
+        for route in ("/map", "/map.json", "/chart.json"):
+            code, _, _ = self.get(route)
+            self.assertIn(code, (302, 401), route)
+
+    def test_the_public_chart_carries_candles_but_not_the_desks_zones(self):
+        """A stranger may see the tape; the levels the desk would TRADE on are
+        its edge, and those stay behind the gate."""
+        full = {"tf": "15m", "live": 3656.9, "dayHigh": 3712.7, "dayLow": 3627.5,
+                "bars": [{"t": "2026-12-18T22:00", "o": 1, "h": 2, "l": 0.5, "c": 1.5}],
+                "rsi": [44.0],
+                "zones": {"sell": [{"price": 3663.67, "touches": 29}], "buy": []},
+                "liquidity": {"above": [3700.0], "below": []},
+                "res": [3661.25], "sup": [3654.45]}
+        old = app.desk.chart_payload
+        app.desk.chart_payload = lambda *a, **k: full   # noqa: ARG005
+        app._CHART_CACHE["at"], app._CHART_CACHE["body"] = 0.0, b""
+        try:
+            body = json.loads(app.public_chart_json().decode())
+        finally:
+            app.desk.chart_payload = old
+            app._CHART_CACHE["at"], app._CHART_CACHE["body"] = 0.0, b""
+
+        self.assertEqual(len(body["bars"]), 1)
+        self.assertEqual(body["rsi"], [44.0])
+        self.assertNotIn("zones", body)
+        self.assertNotIn("liquidity", body)
+        self.assertNotIn("res", body)
+        self.assertNotIn("sup", body)
+
+    def test_the_public_price_carries_four_fields_and_nothing_else(self):
+        full = {"live": 3656.9, "state": "open", "dayDiffPercent": -0.91,
+                "spread": 0.14, "ts": "2026-12-18T22:00:00+00:00"}
+        old = app.desk.price_tick
+        app.desk.price_tick = lambda: full              # noqa: ARG005
+        app._PRICE_CACHE["at"], app._PRICE_CACHE["body"] = 0.0, b""
+        try:
+            body = json.loads(app.public_price_json().decode())
+        finally:
+            app.desk.price_tick = old
+            app._PRICE_CACHE["at"], app._PRICE_CACHE["body"] = 0.0, b""
+        self.assertEqual(set(body), set(app.PUBLIC_PRICE_KEYS))
+        self.assertEqual(body["live"], 3656.9)
+
+
 class PushTest(_Base):
     """Trade notifications: the crypto, the gate, and the one funnel.
 

@@ -1,0 +1,560 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>AYZR — الذهب · Gold</title>
+<meta name="description" content="AYZR — تحليل الذهب اللحظي · Live gold analysis: price, levels, timeframes, bias.">
+<meta name="theme-color" content="#0a0e13">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="AYZR">
+<link rel="manifest" href="/p.webmanifest">
+<link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png">
+<style>
+  :root{
+    --bg:#0a0e13; --card:#141a21; --card2:#111720; --line:#232c36;
+    --txt:#e8eef5; --mut:#8b98a6; --gold:#e3b341;
+    --up:#3fb950; --dn:#f85149; --flat:#8b98a6;
+    --r:14px;
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;padding:0}
+  body{
+    background:radial-gradient(1200px 500px at 50% -180px,#16202b 0%,var(--bg) 55%);
+    color:var(--txt); line-height:1.6; padding-bottom:36px;
+    font-family:system-ui,-apple-system,"Segoe UI",Tahoma,"Noto Naskh Arabic",sans-serif;
+    -webkit-font-smoothing:antialiased;
+  }
+  html[dir="ltr"] body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+  .wrap{max-width:980px;margin:0 auto;padding:0 14px}
+  .num{font-variant-numeric:tabular-nums;direction:ltr;display:inline-block;unicode-bidi:isolate}
+
+  /* ---------- top bar ---------- */
+  .bar{
+    position:sticky;top:0;z-index:30;
+    background:rgba(10,14,19,.86);backdrop-filter:blur(12px);
+    border-bottom:1px solid var(--line);
+  }
+  .bar .in{max-width:980px;margin:0 auto;padding:11px 14px;
+    display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  .brand{font-weight:800;font-size:16px;letter-spacing:.3px;margin:0}
+  .brand em{color:var(--gold);font-style:normal}
+  .live{margin-inline-start:auto;display:flex;align-items:center;gap:7px;
+    font-size:11.5px;color:var(--mut)}
+  .dot{width:7px;height:7px;border-radius:50%;background:var(--up);animation:pulse 1.9s infinite}
+  .dot.off{background:var(--mut);animation:none}
+  @keyframes pulse{0%,100%{opacity:1}50%{opacity:.22}}
+  .lang{
+    font:inherit;font-size:12px;font-weight:800;letter-spacing:.4px;
+    background:transparent;color:var(--gold);border:1px solid #3a3320;
+    border-radius:9px;padding:5px 11px;cursor:pointer
+  }
+  .lang:active{transform:translateY(1px)}
+
+  /* ---------- hero ---------- */
+  .hero{padding:22px 0 6px;text-align:center}
+  .sym{font-size:12px;color:var(--mut);letter-spacing:1.4px;font-weight:700}
+  .px{font-size:clamp(38px,11vw,62px);font-weight:800;line-height:1.05;
+    font-variant-numeric:tabular-nums;direction:ltr;unicode-bidi:isolate;margin:4px 0 2px}
+  .chg{font-size:15px;font-weight:700}
+  .up{color:var(--up)} .dn{color:var(--dn)} .flat{color:var(--flat)}
+  .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:18px 0 4px}
+  .stat{background:var(--card);border:1px solid var(--line);border-radius:11px;padding:9px 10px;text-align:center}
+  .stat .k{font-size:10.5px;color:var(--mut);display:block;margin-bottom:2px}
+  .stat .v{font-size:14.5px;font-weight:700;font-variant-numeric:tabular-nums;direction:ltr;unicode-bidi:isolate}
+  @media(max-width:560px){.stats{grid-template-columns:repeat(2,1fr)}}
+
+  /* ---------- section ---------- */
+  h2{font-size:14px;font-weight:800;margin:30px 0 10px;color:var(--txt);
+    display:flex;align-items:center;gap:8px;letter-spacing:.2px}
+  h2::after{content:"";flex:1;height:1px;background:var(--line)}
+  h2 .ico{font-size:15px}
+
+  /* ---------- frames ---------- */
+  .frames{display:grid;grid-template-columns:repeat(6,1fr);gap:8px}
+  @media(max-width:700px){.frames{grid-template-columns:repeat(3,1fr)}}
+  .fr{background:var(--card);border:1px solid var(--line);border-radius:11px;
+    padding:10px 8px;text-align:center;position:relative;overflow:hidden}
+  .fr::before{content:"";position:absolute;inset-block-start:0;inset-inline:0;height:2.5px}
+  .fr.u::before{background:var(--up)} .fr.d::before{background:var(--dn)} .fr.f::before{background:var(--flat)}
+  .fr .tf{font-size:11.5px;font-weight:800;color:var(--mut);letter-spacing:.6px}
+  .fr .ar{font-size:17px;margin:3px 0 1px;line-height:1}
+  .fr .rs{font-size:11.5px;color:var(--mut);font-variant-numeric:tabular-nums;direction:ltr}
+
+  /* ---------- ladder ---------- */
+  .ladder{background:var(--card);border:1px solid var(--line);border-radius:var(--r);
+    padding:8px;overflow:hidden}
+  .row{display:flex;align-items:center;gap:10px;padding:8px 11px;border-radius:9px;
+    font-size:14px;margin:2px 0}
+  .row .tag{flex:1;font-size:12.5px;color:var(--mut)}
+  .row .val{font-weight:700;font-variant-numeric:tabular-nums;direction:ltr;unicode-bidi:isolate}
+  .row .dist{font-size:11.5px;color:var(--mut);min-width:66px;
+    text-align:end;font-variant-numeric:tabular-nums;direction:ltr}
+  .row.r{background:rgba(248,81,73,.07);box-shadow:inset -3px 0 0 #6e2b28}
+  html[dir="ltr"] .row.r{box-shadow:inset 3px 0 0 #6e2b28}
+  .row.s{background:rgba(63,185,80,.07);box-shadow:inset -3px 0 0 #245c30}
+  html[dir="ltr"] .row.s{box-shadow:inset 3px 0 0 #245c30}
+  .row.now{background:linear-gradient(90deg,rgba(227,179,65,.18),rgba(227,179,65,.07));
+    box-shadow:inset -3px 0 0 var(--gold)}
+  html[dir="ltr"] .row.now{box-shadow:inset 3px 0 0 var(--gold)}
+  .row.now .tag{color:var(--gold);font-weight:800;font-size:13px}
+  .row.now .val{color:var(--gold);font-size:16px}
+
+  /* ---------- bias ---------- */
+  .bias{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:16px}
+  .bias .head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+  .pill{font-size:12px;font-weight:800;padding:4px 12px;border-radius:20px;border:1px solid}
+  .pill.dn{color:var(--dn);border-color:#6e2b28;background:rgba(248,81,73,.1)}
+  .pill.up{color:var(--up);border-color:#2b6b3a;background:rgba(63,185,80,.1)}
+  .pill.f{color:var(--mut);border-color:var(--line);background:var(--card2)}
+  .bias ul{margin:0;padding-inline-start:18px;font-size:13.5px;color:#c9d5e1}
+  .bias li{margin:6px 0}
+  .bias li b{color:var(--txt)}
+
+  /* ---------- prose ---------- */
+  .prose{background:var(--card2);border:1px solid var(--line);border-radius:var(--r);
+    padding:16px;font-size:14px;color:#c9d5e1}
+  .prose p{margin:0 0 10px}
+  .prose p:last-child{margin:0}
+  .note{font-size:12px;color:var(--mut);background:var(--card);border:1px dashed var(--line);
+    border-radius:10px;padding:10px 12px;margin-top:10px}
+
+  /* ---------- ad slot (reserved, empty) ---------- */
+  .chartbox{background:var(--card);border:1px solid var(--line);border-radius:var(--r);
+    padding:8px;overflow:hidden}
+  .chartbox canvas{width:100%;height:auto;display:block;border-radius:9px}
+
+  .ad{border:1px dashed var(--line);border-radius:var(--r);padding:18px;
+    text-align:center;color:#4d5866;font-size:11.5px;letter-spacing:.5px;margin-top:26px}
+
+  footer{margin-top:26px;padding-top:16px;border-top:1px solid var(--line);
+    font-size:11.5px;color:var(--mut);text-align:center;line-height:1.9}
+  .skeleton{color:var(--mut);font-size:13px;padding:22px;text-align:center}
+</style>
+</head>
+<body>
+
+<div class="bar">
+  <div class="in">
+    <p class="brand">🥇 <em>AYZR</em> <span id="brand-sub">— الذهب</span></p>
+    <div class="live"><span class="dot" id="dot"></span><span id="live-txt">…</span></div>
+    <button class="lang" id="lang">EN</button>
+  </div>
+</div>
+
+<div class="wrap">
+
+  <section class="hero">
+    <div class="sym">XAUUSD · <span id="state">…</span></div>
+    <div class="px" id="px">—</div>
+    <div class="chg" id="chg">—</div>
+    <div class="stats">
+      <div class="stat"><span class="k" id="k-high">أعلى اليوم</span><span class="v" id="v-high">—</span></div>
+      <div class="stat"><span class="k" id="k-low">أدنى اليوم</span><span class="v" id="v-low">—</span></div>
+      <div class="stat"><span class="k" id="k-spread">السبريد</span><span class="v" id="v-spread">—</span></div>
+      <div class="stat"><span class="k" id="k-atr">تقلّب يومي</span><span class="v" id="v-atr">—</span></div>
+    </div>
+  </section>
+
+  <h2><span class="ico">📊</span><span id="h-frames">الفريمات</span></h2>
+  <div class="frames" id="frames"><div class="skeleton" id="sk1">…</div></div>
+
+  <h2><span class="ico">🗺️</span><span id="h-levels">خريطة المستويات</span></h2>
+  <div class="ladder" id="ladder"><div class="skeleton">…</div></div>
+
+  <h2><span class="ico">🕯️</span><span id="h-chart">الشمعات — 15 دقيقة</span></h2>
+  <div class="chartbox"><canvas id="chart" width="1400" height="700"></canvas></div>
+
+  <h2><span class="ico">🧭</span><span id="h-bias">الميل العام</span></h2>
+  <div class="bias" id="bias"><div class="skeleton">…</div></div>
+
+  <h2><span class="ico">🧠</span><span id="h-prose">قراءة السوق</span></h2>
+  <div class="prose" id="prose"><div class="skeleton">…</div></div>
+
+  <div class="ad" id="ad">—</div>
+
+  <footer id="foot"></footer>
+</div>
+
+<script>
+"use strict";
+
+const I18N = {
+  ar: {
+    brandSub:"— الذهب",
+    langBtn:"EN",
+    high:"أعلى اليوم", low:"أدنى اليوم", spread:"السبريد", atr:"تقلّب يومي",
+    frames:"الفريمات", levels:"خريطة المستويات", bias:"الميل العام", prose:"قراءة السوق",
+    chart:"الشمعات — 15 دقيقة",
+    dayHigh:"قمة اليوم", dayLow:"قاع اليوم",
+    res:"مقاومة", sup:"دعم", now:"السعر الآن",
+    up:"صاعد", dn:"هابط", flat:"محايد",
+    open:"السوق مفتوح", closed:"السوق مسكّر",
+    pillUp:"ميل صاعد", pillDn:"ميل هابط", pillFlat:"مختلط",
+    tfUp:"{n} من {t} فريمات صاعدة", tfDn:"{n} من {t} فريمات هابطة",
+    nearestRes:"أقرب مقاومة <b>{p}</b> — على بعد {d} نقطة",
+    nearestSup:"أقرب دعم <b>{p}</b> — على بعد {d} نقطة",
+    atrLine:"التقلّب اليومي <b>{a}</b> نقطة — يعني حركة يومية معتادة بهالحجم",
+    above:"فوق", below:"تحت",
+    emaLine:"السعر <b>{s}</b> المتوسط اليومي عند <b>{e}</b>",
+    adSlot:"مساحة إعلانية — محجوزة",
+    foot:"تحليل وتعليم، مش توصية استثمارية. القرار والمسؤولية على المتداول.<br>الأسعار من مصدر وسيط وقد تتأخر ثوانٍ.",
+    noProse:"التحليل المكتوب بالعربي فقط حالياً.",
+    updated:"آخر تحديث"
+  },
+  en: {
+    brandSub:"— Gold",
+    langBtn:"ع",
+    high:"Day high", low:"Day low", spread:"Spread", atr:"Daily ATR",
+    frames:"Timeframes", levels:"Level map", bias:"Overall bias", prose:"Market read",
+    chart:"Candles — 15 minutes",
+    dayHigh:"Day high", dayLow:"Day low",
+    res:"Resistance", sup:"Support", now:"Price now",
+    up:"Up", dn:"Down", flat:"Flat",
+    open:"Market open", closed:"Market closed",
+    pillUp:"Bullish tilt", pillDn:"Bearish tilt", pillFlat:"Mixed",
+    tfUp:"{n} of {t} timeframes up", tfDn:"{n} of {t} timeframes down",
+    nearestRes:"Nearest resistance <b>{p}</b> — {d} pts away",
+    nearestSup:"Nearest support <b>{p}</b> — {d} pts away",
+    atrLine:"Daily ATR <b>{a}</b> pts — the normal size of a day's move",
+    above:"above", below:"below",
+    emaLine:"Price is <b>{s}</b> the daily average at <b>{e}</b>",
+    adSlot:"Ad space — reserved",
+    foot:"Analysis and education, not investment advice. The trader owns the decision.<br>Prices come from a broker feed and may lag by seconds.",
+    noProse:"The written analysis is Arabic-only for now.",
+    updated:"Updated"
+  }
+};
+
+const TF_ORDER = ["1d","4h","1h","30m","15m","5m"];
+const TF_LABEL = {"1d":"1D","4h":"4H","1h":"1H","30m":"30M","15m":"15M","5m":"5M"};
+
+let LANG = "ar";
+let D = null;
+
+const $ = (id) => document.getElementById(id);
+const t = (k) => I18N[LANG][k];
+const fmt = (n, d=2) => Number(n).toLocaleString("en-US", {minimumFractionDigits:d, maximumFractionDigits:d});
+
+function trendClass(v){ return v > 0 ? "u" : v < 0 ? "d" : "f"; }
+function trendWord(v){ return v > 0 ? t("up") : v < 0 ? t("dn") : t("flat"); }
+function trendArrow(v){ return v > 0 ? "▲" : v < 0 ? "▼" : "▬"; }
+function trendColor(v){ return v > 0 ? "up" : v < 0 ? "dn" : "flat"; }
+
+function renderChrome(){
+  document.documentElement.lang = LANG;
+  document.documentElement.dir = (LANG === "ar") ? "rtl" : "ltr";
+  $("brand-sub").textContent = t("brandSub");
+  $("lang").textContent = t("langBtn");
+  $("k-high").textContent = t("high");
+  $("k-low").textContent = t("low");
+  $("k-spread").textContent = t("spread");
+  $("k-atr").textContent = t("atr");
+  $("h-frames").textContent = t("frames");
+  $("h-levels").textContent = t("levels");
+  $("h-bias").textContent = t("bias");
+  $("h-prose").textContent = t("prose");
+  $("h-chart").textContent = t("chart");
+  $("ad").textContent = t("adSlot");
+  $("foot").innerHTML = t("foot");
+}
+
+function renderFrames(){
+  const box = $("frames");
+  if (!D || !D.trends) { box.innerHTML = '<div class="skeleton">…</div>'; return; }
+  box.innerHTML = TF_ORDER.map(tf => {
+    const v = D.trends[tf] ?? 0;
+    const rsi = D.rsis ? D.rsis[tf] : null;
+    const arrow = trendArrow(v);
+    return `<div class="fr ${trendClass(v)}" title="${trendWord(v)}">
+      <div class="tf">${TF_LABEL[tf]}</div>
+      <div class="ar ${trendColor(v)}">${arrow}</div>
+      <div class="rs">${rsi === null || rsi === undefined ? "—" : "RSI " + Math.round(rsi)}</div>
+    </div>`;
+  }).join("");
+}
+
+function renderLadder(){
+  const box = $("ladder");
+  if (!D) { box.innerHTML = '<div class="skeleton">…</div>'; return; }
+  const live = D.live || 0;
+  const res = (D.res || []).slice(0, 4);
+  const sup = (D.sup || []).slice(0, 4);
+  const rows = [];
+  res.slice().reverse().forEach(p => {
+    rows.push(`<div class="row r"><span class="tag">${t("res")}</span>
+      <span class="val">${fmt(p)}</span>
+      <span class="dist">+${fmt(p - live)}</span></div>`);
+  });
+  rows.push(`<div class="row now"><span class="tag">${t("now")}</span>
+    <span class="val">${fmt(live)}</span><span class="dist">0.00</span></div>`);
+  sup.forEach(p => {
+    rows.push(`<div class="row s"><span class="tag">${t("sup")}</span>
+      <span class="val">${fmt(p)}</span>
+      <span class="dist">−${fmt(live - p)}</span></div>`);
+  });
+  box.innerHTML = rows.join("");
+}
+
+function renderBias(){
+  const box = $("bias");
+  if (!D || !D.trends) { box.innerHTML = '<div class="skeleton">…</div>'; return; }
+  const vals = TF_ORDER.map(tf => D.trends[tf] ?? 0);
+  const up = vals.filter(v => v > 0).length;
+  const dn = vals.filter(v => v < 0).length;
+  const tot = vals.length;
+  const net = up - dn;
+  const cls = net > 0 ? "up" : net < 0 ? "dn" : "f";
+  const label = net > 0 ? t("pillUp") : net < 0 ? t("pillDn") : t("pillFlat");
+
+  const items = [];
+  items.push(net < 0 ? t("tfDn").replace("{n}", dn).replace("{t}", tot)
+                     : t("tfUp").replace("{n}", up).replace("{t}", tot));
+
+  const live = D.live || 0;
+  if (D.res && D.res.length) {
+    items.push(t("nearestRes").replace("{p}", fmt(D.res[0]))
+      .replace("{d}", fmt(D.res[0] - live, 1)));
+  }
+  if (D.sup && D.sup.length) {
+    items.push(t("nearestSup").replace("{p}", fmt(D.sup[0]))
+      .replace("{d}", fmt(live - D.sup[0], 1)));
+  }
+  const atr = D.atrs ? D.atrs["1d"] : null;
+  if (atr) items.push(t("atrLine").replace("{a}", fmt(atr, 1)));
+
+  const emaRaw = D.emas ? D.emas["1d"] : null;
+  const ema = (emaRaw && typeof emaRaw === "object") ? emaRaw.e20 : emaRaw;
+  if (ema) {
+    const side = live > ema ? t("above") : t("below");
+    items.push(t("emaLine").replace("{s}", side).replace("{e}", fmt(ema, 1)));
+  }
+
+  box.innerHTML = `<div class="head"><span class="pill ${cls}">${label}</span></div>
+    <ul>${items.map(x => `<li>${x}</li>`).join("")}</ul>`;
+}
+
+function renderProseEn(){
+  // English gets a FACTUAL read assembled from the same numbers the Arabic
+  // bullets are built from -- never a translated guess and never a new level.
+  const live = D.live || 0;
+  const vals = TF_ORDER.map(tf => (D.trends || {})[tf] ?? 0);
+  const up = vals.filter(v => v > 0).length;
+  const dn = vals.filter(v => v < 0).length;
+  const out = [];
+
+  if (dn > up) out.push(`Structure is bearish: ${dn} of ${vals.length} timeframes point down, ${up} point up.`);
+  else if (up > dn) out.push(`Structure is bullish: ${up} of ${vals.length} timeframes point up, ${dn} point down.`);
+  else out.push(`No clear structure: ${up} timeframes up, ${dn} down, the rest flat.`);
+
+  if (D.res && D.res.length) out.push(`First resistance is ${fmt(D.res[0])}, ${fmt(D.res[0] - live, 1)} points above the price. A close above it is the first sign of a bounce.`);
+  if (D.sup && D.sup.length) out.push(`First support is ${fmt(D.sup[0])}, ${fmt(live - D.sup[0], 1)} points below. Losing it opens a deeper drop.`);
+
+  const atr = D.atrs ? D.atrs["1d"] : null;
+  if (atr) out.push(`Daily ATR is ${fmt(atr, 1)} points, so a normal day travels roughly that far.`);
+
+  const emaRaw = D.emas ? D.emas["1d"] : null;
+  const ema = (emaRaw && typeof emaRaw === "object") ? emaRaw.e20 : emaRaw;
+  if (ema) out.push(`Price is ${live > ema ? "above" : "below"} the daily average at ${fmt(ema, 1)}${live > ema ? ", which favours the buyers" : ", which keeps the sellers in control"}.`);
+
+  if (D.dayHigh && D.dayLow) {
+    const rng = D.dayHigh - D.dayLow;
+    const pos = rng > 0 ? ((live - D.dayLow) / rng) * 100 : 50;
+    out.push(`Today's range is ${fmt(rng, 1)} points and the price sits at ${Math.round(pos)}% of it.`);
+  }
+
+  const rsis = D.rsis || {};
+  const rsiD = rsis["1d"];
+  if (rsiD !== null && rsiD !== undefined) {
+    const zone = rsiD >= 70 ? "overbought" : rsiD <= 30 ? "oversold" : "neutral";
+    out.push(`Daily RSI is ${Math.round(rsiD)} — ${zone}.`);
+  }
+
+  out.push(`<i>This read is generated from the live numbers above. It is analysis, not a recommendation.</i>`);
+  return out.map(x => `<p>• ${x}</p>`).join("");
+}
+
+function renderProse(){
+  const box = $("prose");
+  if (!D) { box.innerHTML = '<div class="skeleton">…</div>'; return; }
+  if (LANG !== "ar") {
+    box.innerHTML = renderProseEn();
+    return;
+  }
+  const r = D.report || {};
+  const bullets = (r.bullets || []).slice(0, 6);
+  const struct = r.structure ? `<p><b>${r.structure}</b></p>` : "";
+  if (!bullets.length && !struct) { box.innerHTML = `<p class="skeleton">…</p>`; return; }
+  box.innerHTML = struct + bullets.map(b => `<p>• ${b}</p>`).join("");
+}
+
+function drawChart(d){
+  const cv = $("chart");
+  if (!cv || !d || !d.bars || !d.bars.length) return;
+  const ctx = cv.getContext("2d");
+  const W = cv.width, H = cv.height;
+  const bars = d.bars;
+  const PAD_L = 74, PAD_R = 26, PAD_T = 20, PAD_B = 116;
+  const plotW = W - PAD_L - PAD_R, plotH = H - PAD_T - PAD_B;
+  const rsiTop = PAD_T + plotH + 18, rsiH = PAD_B - 38;
+
+  let pmin = Math.min(...bars.map(b => b.l)), pmax = Math.max(...bars.map(b => b.h));
+  if (d.dayLow != null) pmin = Math.min(pmin, d.dayLow);
+  if (d.dayHigh != null) pmax = Math.max(pmax, d.dayHigh);
+  const pad = (pmax - pmin) * 0.05; pmin -= pad; pmax += pad;
+  const yP = p => PAD_T + plotH * (pmax - p) / (pmax - pmin);
+  const xB = i => PAD_L + plotW * (i + 0.5) / bars.length;
+
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = "#111720"; ctx.fillRect(0, 0, W, H);
+
+  ctx.font = "15px system-ui"; ctx.textBaseline = "middle";
+  for (let k = 0; k <= 6; k++) {
+    const p = pmin + (pmax - pmin) * k / 6, y = yP(p);
+    ctx.strokeStyle = "#1b2530"; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(PAD_L, y); ctx.lineTo(W - PAD_R, y); ctx.stroke();
+    ctx.fillStyle = "#6e7b8a"; ctx.textAlign = "right";
+    ctx.fillText(p.toFixed(1), PAD_L - 10, y);
+  }
+
+  if (d.dayHigh != null && d.dayLow != null) {
+    const yT = yP(d.dayHigh), yB = yP(d.dayLow);
+    ctx.fillStyle = "rgba(88,166,255,0.06)";
+    ctx.fillRect(PAD_L, yT, plotW, Math.max(1, yB - yT));
+    ctx.strokeStyle = "rgba(88,166,255,0.45)"; ctx.setLineDash([6, 5]); ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(PAD_L, yT); ctx.lineTo(W - PAD_R, yT); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(PAD_L, yB); ctx.lineTo(W - PAD_R, yB); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = "#58a6ff"; ctx.font = "bold 14px system-ui"; ctx.textAlign = "left";
+    ctx.fillText(t("dayHigh") + " " + fmt(d.dayHigh), PAD_L + 6, yT - 12);
+    ctx.fillText(t("dayLow") + " " + fmt(d.dayLow), PAD_L + 6, yB + 14);
+  }
+
+  const bw = Math.max(2, plotW / bars.length * 0.62);
+  for (let i = 0; i < bars.length; i++) {
+    const b = bars[i], x = xB(i), up = b.c >= b.o;
+    ctx.strokeStyle = ctx.fillStyle = up ? "#3fb950" : "#f85149";
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(x, yP(b.h)); ctx.lineTo(x, yP(b.l)); ctx.stroke();
+    const yo = yP(b.o), yc = yP(b.c);
+    ctx.fillRect(x - bw / 2, Math.min(yo, yc), bw, Math.max(1.5, Math.abs(yc - yo)));
+  }
+
+  const yL = yP(d.live);
+  ctx.strokeStyle = "#f0f6fc"; ctx.setLineDash([4, 4]); ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(PAD_L, yL); ctx.lineTo(W - PAD_R, yL); ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.fillStyle = "#111720"; ctx.fillRect(W - PAD_R + 2, yL - 11, 70, 22);
+  ctx.fillStyle = "#f0f6fc"; ctx.font = "bold 14px system-ui"; ctx.textAlign = "left";
+  ctx.fillText(fmt(d.live), W - PAD_R + 6, yL);
+
+  ctx.fillStyle = "#6e7b8a"; ctx.font = "13px system-ui"; ctx.textAlign = "left";
+  ctx.fillText("RSI (14)", PAD_L, rsiTop - 4);
+  ctx.strokeStyle = "#1b2530"; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(PAD_L, rsiTop); ctx.lineTo(W - PAD_R, rsiTop); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(PAD_L, rsiTop + rsiH); ctx.lineTo(W - PAD_R, rsiTop + rsiH); ctx.stroke();
+  const yR = r => rsiTop + rsiH * (100 - r) / 100;
+  for (const lv of [30, 70]) {
+    const y = yR(lv);
+    ctx.strokeStyle = lv === 30 ? "rgba(63,185,80,0.4)" : "rgba(248,81,73,0.4)";
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath(); ctx.moveTo(PAD_L, y); ctx.lineTo(W - PAD_R, y); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = lv === 30 ? "#3fb950" : "#f85149"; ctx.font = "12px system-ui";
+    ctx.textAlign = "right"; ctx.fillText(lv, PAD_L - 10, y);
+  }
+  ctx.strokeStyle = "#58a6ff"; ctx.lineWidth = 1.6;
+  ctx.beginPath(); let started = false;
+  for (let i = 0; i < (d.rsi || []).length; i++) {
+    if (d.rsi[i] == null) continue;
+    const x = xB(i), y = yR(d.rsi[i]);
+    if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+
+  ctx.fillStyle = "#6e7b8a"; ctx.font = "12px system-ui"; ctx.textAlign = "center";
+  for (let i = 0; i < bars.length; i += 24) ctx.fillText(bars[i].t.slice(11, 16), xB(i), H - 14);
+  ctx.fillStyle = "#4b5563"; ctx.fillText("UTC", W - PAD_R - 20, H - 2);
+}
+
+async function chartTick(){
+  try {
+    const res = await fetch("/p/chart.json?_=" + Date.now(), {cache:"no-store"});
+    if (!res.ok) return;
+    drawChart(await res.json());
+  } catch (e) {}
+}
+
+function renderAll(){
+  renderChrome();
+  renderFrames();
+  renderLadder();
+  renderBias();
+  renderProse();
+  if (D) {
+    $("px").textContent = fmt(D.live);
+    const chg = D.dayDiffPercent;
+    const el = $("chg");
+    if (chg === null || chg === undefined) { el.textContent = "—"; el.className = "chg flat"; }
+    else {
+      el.textContent = (chg > 0 ? "▲ +" : chg < 0 ? "▼ " : "") + fmt(chg, 2) + "%";
+      el.className = "chg " + (chg > 0 ? "up" : chg < 0 ? "dn" : "flat");
+    }
+    $("v-high").textContent = D.dayHigh ? fmt(D.dayHigh) : "—";
+    $("v-low").textContent = D.dayLow ? fmt(D.dayLow) : "—";
+    $("v-spread").textContent = (D.spread !== null && D.spread !== undefined) ? fmt(D.spread) : "—";
+    $("v-atr").textContent = (D.atrs && D.atrs["1d"]) ? fmt(D.atrs["1d"], 1) : "—";
+    $("state").textContent = D.state === "open" ? t("open") : t("closed");
+    $("dot").className = "dot" + (D.state === "open" ? "" : " off");
+  }
+}
+
+async function loadMap(){
+  try {
+    const res = await fetch("/map.json?_=" + Date.now(), {cache:"no-store"});
+    if (!res.ok) throw new Error("http " + res.status);
+    D = await res.json();
+    renderAll();
+  } catch (e) {
+    $("live-txt").textContent = "—";
+  }
+}
+
+async function tickPrice(){
+  try {
+    const res = await fetch("/p/price?_=" + Date.now(), {cache:"no-store"});
+    if (!res.ok) return;
+    const p = await res.json();
+    if (p && p.live) {
+      D = Object.assign({}, D || {}, {
+        live: p.live, state: p.state,
+        dayDiffPercent: p.dayDiffPercent, spread: p.spread
+      });
+      renderAll();
+      $("live-txt").textContent = t("updated") + " " + new Date().toLocaleTimeString(
+        LANG === "ar" ? "ar-SY" : "en-GB", {hour:"2-digit", minute:"2-digit"});
+    }
+  } catch (e) {}
+}
+
+$("lang").addEventListener("click", () => {
+  LANG = (LANG === "ar") ? "en" : "ar";
+  try { localStorage.setItem("ayzr_lang", LANG); } catch (e) {}
+  renderAll();
+});
+
+try {
+  const saved = localStorage.getItem("ayzr_lang");
+  if (saved === "en" || saved === "ar") LANG = saved;
+} catch (e) {}
+
+renderChrome();
+loadMap().then(() => { chartTick(); tickPrice(); });
+setInterval(tickPrice, 5000);
+setInterval(loadMap, 300000);
+setInterval(chartTick, 60000);
+</script>
+</body>
+</html>

@@ -47,6 +47,9 @@ MAP_CACHE_S = 15     # the live map is a heavy read; serve it from a short cache
 CHART_CACHE_S = 20   # the candle chart reads one frame; a slightly longer cache
 PRICE_CACHE_S = 2    # the price is one light call; let it feel near-instant
 MAP_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "map.html")
+PUBLIC_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "public.html")
+PUBLIC_MANIFEST_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                    "public.webmanifest")
 COMPARE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "comparison.html")
 APP_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.html")
 GATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gate.html")
@@ -88,6 +91,24 @@ _CHART_CACHE: dict = {"at": 0.0, "body": b""}
 _CHART_LOCK = threading.Lock()
 _PRICE_CACHE: dict = {"at": 0.0, "body": b""}
 _PRICE_LOCK = threading.Lock()
+_PUBLIC_CACHE: dict = {"at": 0.0, "body": b""}
+_PUBLIC_LOCK = threading.Lock()
+
+# Everything the public page may show. A whitelist, not a blacklist: the map
+# payload also carries the desk's own plan, its scenarios, its armed setups and
+# the owner's watch points, and none of that belongs on a page a stranger reads.
+# Listing what may pass means a field added to map_payload() tomorrow stays
+# private until someone decides it is safe.
+PUBLIC_MAP_KEYS = ("symbol", "live", "state", "dayDiffPercent", "dayHigh",
+                   "dayLow", "spread", "trends", "rsis", "atrs", "emas",
+                   "res", "sup")
+PUBLIC_REPORT_KEYS = ("bias", "structure", "bullets", "levels", "fib",
+                      "sessions", "clock", "tz")
+PUBLIC_PRICE_KEYS = ("live", "state", "dayDiffPercent", "spread")
+# The candle chart, minus the desk's zones. The tape is public; the levels the
+# desk would TRADE are not -- a stranger gets the candles, the day band and the
+# RSI, and the buy/sell zones stay behind the gate.
+PUBLIC_CHART_KEYS = ("tf", "live", "dayHigh", "dayLow", "bars", "rsi")
 
 
 def price_json() -> bytes:
@@ -121,6 +142,65 @@ def map_json() -> bytes:
     with _MAP_LOCK:
         _MAP_CACHE["at"], _MAP_CACHE["body"] = now, body
     return body
+
+
+def public_json() -> bytes:
+    """The SAME read as map_json, cut down to what a stranger may see.
+
+    One source, two views: the numbers are taken from the cached map payload,
+    never re-read, so the public page and the owner's page can never quote
+    different prices. Only PUBLIC_MAP_KEYS / PUBLIC_REPORT_KEYS survive, which
+    is what keeps the owner's plan, scenarios and watch points private.
+    """
+    now = time.monotonic()
+    with _PUBLIC_LOCK:
+        if _PUBLIC_CACHE["body"] and now - _PUBLIC_CACHE["at"] < MAP_CACHE_S:
+            return _PUBLIC_CACHE["body"]
+    try:
+        full = json.loads(map_json().decode())
+        if "error" in full:
+            return json.dumps({"error": "read failed"}).encode()
+        out = {k: full[k] for k in PUBLIC_MAP_KEYS if k in full}
+        rep = full.get("report") or {}
+        out["report"] = {k: rep[k] for k in PUBLIC_REPORT_KEYS if k in rep}
+        body = json.dumps(out, ensure_ascii=False).encode()
+    except Exception as exc:  # noqa: BLE001 - a failed read must not 500 the page
+        print(f"public payload failed: {exc}", flush=True)
+        return json.dumps({"error": "read failed"}).encode()
+    with _PUBLIC_LOCK:
+        _PUBLIC_CACHE["at"], _PUBLIC_CACHE["body"] = now, body
+    return body
+
+
+def public_price_json() -> bytes:
+    """The public tick: four fields, cut from the same cached price.
+
+    A separate route rather than reusing `/price`, so the owner's route keeps
+    its gate and a field added to price_tick() tomorrow cannot ride out to a
+    stranger by accident.
+    """
+    try:
+        raw = json.loads(price_json().decode())
+        if "error" in raw:
+            return json.dumps({"error": "read failed"}).encode()
+        out = {k: raw[k] for k in PUBLIC_PRICE_KEYS if k in raw}
+        return json.dumps(out, ensure_ascii=False).encode()
+    except Exception as exc:  # noqa: BLE001
+        print(f"public price failed: {exc}", flush=True)
+        return json.dumps({"error": "read failed"}).encode()
+
+
+def public_chart_json() -> bytes:
+    """The candles, cut from the same cached chart the owner's page draws."""
+    try:
+        raw = json.loads(chart_json().decode())
+        if "error" in raw:
+            return json.dumps({"error": "read failed"}).encode()
+        out = {k: raw[k] for k in PUBLIC_CHART_KEYS if k in raw}
+        return json.dumps(out, ensure_ascii=False).encode()
+    except Exception as exc:  # noqa: BLE001
+        print(f"public chart failed: {exc}", flush=True)
+        return json.dumps({"error": "read failed"}).encode()
 
 
 def _notify_payload() -> dict:
@@ -272,7 +352,15 @@ class Health(BaseHTTPRequestHandler):
         if not GATE_PASSWORD:
             return True   # no password set: behave exactly as before
         if path in ("/login", "/health", "/manifest.webmanifest", "/sw.js",
-                    "/vapid"):
+                    "/vapid", "/p.webmanifest"):
+            return True
+        # The public page and its two data routes. They are open because that
+        # is the point -- a stranger with the link reads the market -- and they
+        # are SAFE to open because each one is cut down to a whitelist: no
+        # plan, no scenarios, no watch points, no journal. `/price` is NOT
+        # here on purpose; the public page ticks from `/p/price`, so the
+        # owner's own routes keep answering 401 exactly as before.
+        if path in ("/p", "/p.json", "/p/price", "/p/chart.json"):
             return True
         return path.startswith("/icons/")
 
@@ -394,6 +482,40 @@ class Health(BaseHTTPRequestHandler):
             return
         if not self._allowed(path) and not _gate_ok(self._cookie()):
             self._deny()
+            return
+        if path == "/p":
+            # The public, bilingual, read-only page: price, timeframes, levels,
+            # bias, and the written read. No plan, no scenarios, no watch
+            # points, no reservation form -- a stranger reads the market and
+            # nothing else. It reads /p.json, which is cut from the same cached
+            # payload /map.json serves.
+            try:
+                with open(PUBLIC_PATH, "rb") as fh:
+                    self._send_raw(200, "text/html; charset=utf-8", fh.read())
+            except Exception as exc:  # noqa: BLE001
+                self._send(500, {"error": f"public page missing: {exc}"})
+            return
+        if path == "/p.json":
+            self._send_raw(200, "application/json; charset=utf-8", public_json())
+            return
+        if path == "/p/price":
+            self._send_raw(200, "application/json; charset=utf-8",
+                           public_price_json())
+            return
+        if path == "/p/chart.json":
+            self._send_raw(200, "application/json; charset=utf-8",
+                           public_chart_json())
+            return
+        if path == "/p.webmanifest":
+            # The public page needs its OWN manifest: the desk's manifest points
+            # at /app, so installing from the public page would drop a stranger
+            # on a login wall. Same icons, different start_url.
+            try:
+                with open(PUBLIC_MANIFEST_PATH, "rb") as fh:
+                    self._send_raw(200, "application/manifest+json; charset=utf-8",
+                                   fh.read())
+            except Exception as exc:  # noqa: BLE001
+                self._send(404, {"error": f"manifest missing: {exc}"})
             return
         if path == "/vapid":
             # The public half of the VAPID key. A public key is safe to hand a
