@@ -13,6 +13,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -474,6 +475,47 @@ class PublicPageTest(_Base):
             app._PRICE_CACHE["at"], app._PRICE_CACHE["body"] = 0.0, b""
         self.assertEqual(set(body), set(app.PUBLIC_PRICE_KEYS))
         self.assertEqual(body["live"], 3656.9)
+
+    def test_the_warmer_pays_for_the_read_so_a_visitor_does_not(self):
+        """A cold map payload is ~5.6s from Render; a cache hit is ~0.14s.
+
+        The warmer runs the same read on a timer. If it ever stopped filling
+        the cache, every visitor whose arrival landed after the 15s TTL would
+        stare at a skeleton -- the bug that made the page look broken.
+        """
+        calls = []
+        full = {"symbol": "XAUUSD", "live": 3656.9, "trends": {"1d": -1},
+                "report": {"bias": "مائل للهبوط"}}
+        old = app.desk.map_payload
+        old_chart = app.desk.chart_payload
+        app.desk.map_payload = lambda: (calls.append(1), full)[1]
+        app.desk.chart_payload = lambda *a, **k: {"tf": "15m", "bars": []}
+        old_warm, old_ttl = app.MAP_WARM_S, app.MAP_CACHE_S
+        app.MAP_WARM_S = app.MAP_CACHE_S = 0.01
+        app._PUBLIC_CACHE["at"], app._PUBLIC_CACHE["body"] = 0.0, b""
+        app._CHART_CACHE["at"], app._CHART_CACHE["body"] = 0.0, b""
+        stop = threading.Event()
+        t = threading.Thread(target=app.warmer_loop, args=(stop,), daemon=True)
+        try:
+            t.start()
+            time.sleep(0.25)
+            stop.set()
+            t.join(timeout=5)
+            self.assertGreaterEqual(len(calls), 2, "the warmer ran once, not on a loop")
+            self.assertFalse(t.is_alive(), "the warmer ignored the stop event")
+            # And the cache it left behind answers without another read.
+            app.MAP_CACHE_S = 15
+            before = len(calls)
+            body = json.loads(app.public_json().decode())
+            self.assertEqual(len(calls), before, "a cache hit still re-read the tape")
+            self.assertEqual(body["live"], 3656.9)
+        finally:
+            stop.set()
+            app.desk.map_payload = old
+            app.desk.chart_payload = old_chart
+            app.MAP_WARM_S, app.MAP_CACHE_S = old_warm, old_ttl
+            app._PUBLIC_CACHE["at"], app._PUBLIC_CACHE["body"] = 0.0, b""
+            app._CHART_CACHE["at"], app._CHART_CACHE["body"] = 0.0, b""
 
 
 class PushTest(_Base):

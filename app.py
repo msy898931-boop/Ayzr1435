@@ -43,9 +43,15 @@ FIRST_PING_S = 60   # ping soon after boot, then settle into the 8-minute beat
 PING_RETRY_S = 45   # a failed beat is retried quickly, not after a full interval
 PING_TRIES = 3
 RESTORE_WAIT_S = 60  # never let a slow Telegram delay the bot for longer than this
-MAP_CACHE_S = 15     # the live map is a heavy read; serve it from a short cache
-CHART_CACHE_S = 20   # the candle chart reads one frame; a slightly longer cache
+# The heavy reads are warmed on a timer (MAP_WARM_S) that is SHORTER than their
+# cache life, so a visitor always lands on a warm cache and never pays the 6s
+# cold read. The intervals are deliberately not tiny: every warm is ~10 upstream
+# calls, and at 12s that is 72 000 requests a day to a free feed -- a rate limit
+# waiting to happen. 60s against a 90s TTL is the same guarantee at 1/5 the load.
+MAP_CACHE_S = 90     # the live map is a heavy read; the warmer keeps it fresh
+CHART_CACHE_S = 60   # the candle chart reads one frame; same reasoning
 PRICE_CACHE_S = 2    # the price is one light call; let it feel near-instant
+MAP_WARM_S = 60      # must stay BELOW MAP_CACHE_S, or a visitor hits a cold cache
 MAP_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "map.html")
 PUBLIC_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "public.html")
 PUBLIC_MANIFEST_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -127,10 +133,11 @@ def price_json() -> bytes:
     return body
 
 
-def map_json() -> bytes:
+def map_json(force: bool = False) -> bytes:
     now = time.monotonic()
     with _MAP_LOCK:
-        if _MAP_CACHE["body"] and now - _MAP_CACHE["at"] < MAP_CACHE_S:
+        if (not force and _MAP_CACHE["body"]
+                and now - _MAP_CACHE["at"] < MAP_CACHE_S):
             return _MAP_CACHE["body"]
     # Build OUTSIDE the lock: a slow read must not block a second caller, and
     # two readers racing simply produce the same payload.
@@ -140,11 +147,11 @@ def map_json() -> bytes:
         print(f"map payload failed: {exc}", flush=True)
         return json.dumps({"error": "read failed"}).encode()
     with _MAP_LOCK:
-        _MAP_CACHE["at"], _MAP_CACHE["body"] = now, body
+        _MAP_CACHE["at"], _MAP_CACHE["body"] = time.monotonic(), body
     return body
 
 
-def public_json() -> bytes:
+def public_json(force: bool = False) -> bytes:
     """The SAME read as map_json, cut down to what a stranger may see.
 
     One source, two views: the numbers are taken from the cached map payload,
@@ -154,10 +161,11 @@ def public_json() -> bytes:
     """
     now = time.monotonic()
     with _PUBLIC_LOCK:
-        if _PUBLIC_CACHE["body"] and now - _PUBLIC_CACHE["at"] < MAP_CACHE_S:
+        if (not force and _PUBLIC_CACHE["body"]
+                and now - _PUBLIC_CACHE["at"] < MAP_CACHE_S):
             return _PUBLIC_CACHE["body"]
     try:
-        full = json.loads(map_json().decode())
+        full = json.loads(map_json(force=force).decode())
         if "error" in full:
             return json.dumps({"error": "read failed"}).encode()
         out = {k: full[k] for k in PUBLIC_MAP_KEYS if k in full}
@@ -168,7 +176,7 @@ def public_json() -> bytes:
         print(f"public payload failed: {exc}", flush=True)
         return json.dumps({"error": "read failed"}).encode()
     with _PUBLIC_LOCK:
-        _PUBLIC_CACHE["at"], _PUBLIC_CACHE["body"] = now, body
+        _PUBLIC_CACHE["at"], _PUBLIC_CACHE["body"] = time.monotonic(), body
     return body
 
 
@@ -190,10 +198,10 @@ def public_price_json() -> bytes:
         return json.dumps({"error": "read failed"}).encode()
 
 
-def public_chart_json() -> bytes:
+def public_chart_json(force: bool = False) -> bytes:
     """The candles, cut from the same cached chart the owner's page draws."""
     try:
-        raw = json.loads(chart_json().decode())
+        raw = json.loads(chart_json(force=force).decode())
         if "error" in raw:
             return json.dumps({"error": "read failed"}).encode()
         out = {k: raw[k] for k in PUBLIC_CHART_KEYS if k in raw}
@@ -231,7 +239,7 @@ def _notify_payload() -> dict:
             "n": len(op), "url": "/app?tab=sig"}
 
 
-def chart_json() -> bytes:
+def chart_json(force: bool = False) -> bytes:
     """The candle chart data: 15m bars, RSI line, and the bot's own zones.
 
     Same caching shape as map_json -- the chart is a heavier read than the
@@ -239,7 +247,8 @@ def chart_json() -> bytes:
     """
     now = time.monotonic()
     with _CHART_LOCK:
-        if _CHART_CACHE["body"] and now - _CHART_CACHE["at"] < CHART_CACHE_S:
+        if (not force and _CHART_CACHE["body"]
+                and now - _CHART_CACHE["at"] < CHART_CACHE_S):
             return _CHART_CACHE["body"]
     try:
         body = json.dumps(desk.chart_payload(), ensure_ascii=False).encode()
@@ -247,7 +256,7 @@ def chart_json() -> bytes:
         print(f"chart payload failed: {exc}", flush=True)
         return json.dumps({"error": "read failed"}).encode()
     with _CHART_LOCK:
-        _CHART_CACHE["at"], _CHART_CACHE["body"] = now, body
+        _CHART_CACHE["at"], _CHART_CACHE["body"] = time.monotonic(), body
     return body
 
 
@@ -687,6 +696,26 @@ class Health(BaseHTTPRequestHandler):
         pass
 
 
+def warmer_loop(stop: threading.Event) -> None:
+    """Keep the map and chart caches warm, so the first visitor is not the one
+    who pays for the read.
+
+    A cold map payload is six frame reads plus the news feed: measured at 5.6s
+    from Render, against 0.14s on a cache hit. That is the difference between a
+    page that opens and a page that looks broken, and every visitor used to hit
+    it whenever the 15s cache had lapsed. Warming is not extra work -- it is the
+    same read, done once on a timer instead of once per visitor.
+    """
+    while not stop.is_set():
+        try:
+            public_json(force=True)
+            public_chart_json(force=True)
+        except Exception as exc:  # noqa: BLE001 - a warmer must never die loudly
+            print(f"warm failed: {exc}", flush=True)
+        if stop.wait(MAP_WARM_S):
+            return
+
+
 def self_ping_loop(stop: threading.Event) -> None:
     """Keep this service warm from the inside.
 
@@ -768,6 +797,9 @@ def main() -> int:
                      daemon=True).start()
     threading.Thread(target=desk._supervise,
                      args=("self-ping", self_ping_loop, (stop,), stop),
+                     daemon=True).start()
+    threading.Thread(target=desk._supervise,
+                     args=("warmer", warmer_loop, (stop,), stop),
                      daemon=True).start()
     print(f"marketdesk: polling @Ayzr1324_bot (auto-trade {auto})", flush=True)
     try:

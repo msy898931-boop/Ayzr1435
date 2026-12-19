@@ -11,6 +11,7 @@ bot. This wrapper reuses app.py's HTTP handler (so /map, /map.json,
 from __future__ import annotations
 
 import os
+import threading
 from http.server import ThreadingHTTPServer
 
 import app
@@ -19,6 +20,10 @@ import app
 def main() -> int:
     port = int(os.environ.get("PORT", "12000"))
     server = ThreadingHTTPServer(("0.0.0.0", port), app.Health)
+    # Same warmer the Render wrapper runs, so a page served here is as fast as
+    # the live one. It reads the market only -- no Telegram, no desk.
+    stop = threading.Event()
+    threading.Thread(target=app.warmer_loop, args=(stop,), daemon=True).start()
     print(f"map server up: http://0.0.0.0:{port}/map", flush=True)
     try:
         server.serve_forever()
