@@ -387,7 +387,7 @@ class PublicPageTest(_Base):
                        "read": "y", "days": [], "gap_lines": []},
         }
         old = app.desk.map_payload
-        app.desk.map_payload = lambda: full          # noqa: ARG005
+        app.desk.map_payload = lambda: full
         app._MAP_CACHE["at"], app._MAP_CACHE["body"] = 0.0, b""
         app._PUBLIC_CACHE["at"], app._PUBLIC_CACHE["body"] = 0.0, b""
         try:
@@ -417,7 +417,7 @@ class PublicPageTest(_Base):
         full["something_new"] = {"secret": 1}
         full["report"]["something_else"] = 2
         old = app.desk.map_payload
-        app.desk.map_payload = lambda: full          # noqa: ARG005
+        app.desk.map_payload = lambda: full
         app._MAP_CACHE["at"], app._MAP_CACHE["body"] = 0.0, b""
         app._PUBLIC_CACHE["at"], app._PUBLIC_CACHE["body"] = 0.0, b""
         try:
@@ -446,7 +446,7 @@ class PublicPageTest(_Base):
                 "liquidity": {"above": [3700.0], "below": []},
                 "res": [3661.25], "sup": [3654.45]}
         old = app.desk.chart_payload
-        app.desk.chart_payload = lambda *a, **k: full   # noqa: ARG005
+        app.desk.chart_payload = lambda *a, **k: full
         app._CHART_CACHE["at"], app._CHART_CACHE["body"] = 0.0, b""
         try:
             body = json.loads(app.public_chart_json().decode())
@@ -465,7 +465,7 @@ class PublicPageTest(_Base):
         full = {"live": 3656.9, "state": "open", "dayDiffPercent": -0.91,
                 "spread": 0.14, "ts": "2026-12-18T22:00:00+00:00"}
         old = app.desk.price_tick
-        app.desk.price_tick = lambda: full              # noqa: ARG005
+        app.desk.price_tick = lambda: full
         app._PRICE_CACHE["at"], app._PRICE_CACHE["body"] = 0.0, b""
         try:
             body = json.loads(app.public_price_json().decode())

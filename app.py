@@ -354,11 +354,11 @@ class Health(BaseHTTPRequestHandler):
         if path in ("/login", "/health", "/manifest.webmanifest", "/sw.js",
                     "/vapid", "/p.webmanifest"):
             return True
-        # The public page and its two data routes. They are open because that
-        # is the point -- a stranger with the link reads the market -- and they
-        # are SAFE to open because each one is cut down to a whitelist: no
-        # plan, no scenarios, no watch points, no journal. `/price` is NOT
-        # here on purpose; the public page ticks from `/p/price`, so the
+        # The public page and its three data routes. They are open because
+        # that is the point -- a stranger with the link reads the market -- and
+        # they are SAFE to open because each one is cut down to a whitelist: no
+        # plan, no scenarios, no watch points, no zones, no journal. `/price`
+        # is NOT here on purpose; the public page ticks from `/p/price`, so the
         # owner's own routes keep answering 401 exactly as before.
         if path in ("/p", "/p.json", "/p/price", "/p/chart.json"):
             return True
