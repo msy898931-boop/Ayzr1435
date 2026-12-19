@@ -1892,3 +1892,18 @@ Detail for all of these lives in `MARKETDESK.md`; the daily log is `2026-11-02.m
 - ⚠ **Low 4h ADX beside a high 1h ADX = a NEW move, not an absent one.** On
   2026-12-16 1h ADX ran 21.8→39.2 while 4h read 10.5; the 4h was simply lagging
   three fresh down bars. Do not read the 4h number as "no trend".
+
+## ⭐ READ FIRST: handoff for the gold analysis session (2026-12-19)
+
+- **`HANDOFF-2026-12-19.md` in this directory is the resume point.** It carries
+  the full gold/dollar analysis handed to the owner on 2026-12-18: every level,
+  every cross-asset number, the three scenarios with probabilities, the trade
+  plan day by day, and the verdict on tickVolume/order flow.
+- The owner asked explicitly for a backup that survives the conversation being
+  closed and reopened. When he says «كمّل من محل ما وقفنا», read that file,
+  re-check the live price, and compare the market to the plan — do NOT rebuild
+  the report from scratch.
+- ⚠ **The next-week economic calendar was never obtained** (three sources
+  refused). Do not invent dates. It is the biggest hole in that report.
+- ⚠ **The owner's rule stands: never name files, functions, env vars, URLs or
+  hashes in chat.** This handoff is for the agent, not for him.
