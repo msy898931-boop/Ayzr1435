@@ -513,7 +513,7 @@ function renderAll(){
 
 async function loadMap(){
   try {
-    const res = await fetch("/map.json?_=" + Date.now(), {cache:"no-store"});
+    const res = await fetch("/p.json?_=" + Date.now(), {cache:"no-store"});
     if (!res.ok) throw new Error("http " + res.status);
     D = await res.json();
     renderAll();
@@ -527,8 +527,11 @@ async function tickPrice(){
     const res = await fetch("/p/price?_=" + Date.now(), {cache:"no-store"});
     if (!res.ok) return;
     const p = await res.json();
-    if (p && p.live) {
-      D = Object.assign({}, D || {}, {
+    if (p && p.live && D && D.trends) {
+      // Only a FULL payload is repainted. A tick that lands before the first
+      // read would otherwise replace the skeleton with half a page: a price
+      // and four dashes, which reads as a broken app rather than a loading one.
+      D = Object.assign({}, D, {
         live: p.live, state: p.state,
         dayDiffPercent: p.dayDiffPercent, spread: p.spread
       });
@@ -551,7 +554,20 @@ try {
 } catch (e) {}
 
 renderChrome();
-loadMap().then(() => { chartTick(); tickPrice(); });
+
+async function bootMap(tries){
+  for (let i = 0; i < tries; i++) {
+    await loadMap();
+    if (D && D.trends) return true;
+    await new Promise(r => setTimeout(r, 1200 * (i + 1)));
+  }
+  return false;
+}
+
+bootMap(6).then(ok => {
+  if (ok) { chartTick(); tickPrice(); }
+  else { $("live-txt").textContent = "…"; }
+});
 setInterval(tickPrice, 5000);
 setInterval(loadMap, 300000);
 setInterval(chartTick, 60000);
