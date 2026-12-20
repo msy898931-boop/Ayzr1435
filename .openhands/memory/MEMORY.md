@@ -1946,3 +1946,25 @@ Detail for all of these lives in `MARKETDESK.md`; the daily log is `2026-11-02.m
   refused). Do not invent dates. It is the biggest hole in that report.
 - ⚠ **The owner's rule stands: never name files, functions, env vars, URLs or
   hashes in chat.** This handoff is for the agent, not for him.
+
+## Ads: one written page, one read page (2026-11-17)
+
+- ⭐ **A route that exists is not a route that answers.** `/panel/ads` was
+  handled in `_panel_route` but missing from the `if path in (...)` dispatch
+  tuple in `do_GET` -- so the owner got 401 from his own panel. A new panel
+  route needs BOTH places.
+- ⭐ **`/ad-image/<id>` accepts the gate cookie OR the owner cookie.** Readers
+  hold the gate; the owner writing ads holds the owner cookie and must see his
+  own photo. It also had to sit ABOVE the gate check, or the gate refused the
+  request before the route ran. A test found this; reading did not.
+- **Sniff bytes, not the declared type.** A photo goes up as a data URL so the
+  write stays `application/json` (the CSRF rule); `add_ad` then checks magic
+  bytes and the route serves with `nosniff`.
+- **`file_id` never leaves the server** -- it is a handle into Telegram storage,
+  so publishing it would bypass the gate. `ads_public()` rebuilds each dict.
+- Ads ride the pinned backup, restore only when the file is ABSENT, and
+  `ADS_PATH` is in `backup_loop`'s stamp.
+- ⚠ **A test leaked `bot._DESK_TG` as the string "FAKE"** and my best-effort
+  photo mirror swallowed the AttributeError. Fixed both: the test restores the
+  global, and the mirror checks `hasattr`. Swallowed exceptions hide this class
+  of bug -- print the type at minimum.
