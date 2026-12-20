@@ -250,7 +250,7 @@
     height:calc(var(--nav-h) + env(safe-area-inset-bottom, 0px));
     padding-bottom:env(safe-area-inset-bottom, 0px);
     background:rgba(13,17,23,.97); border-top:1px solid var(--line);
-    display:grid; grid-template-columns:repeat(5,1fr);
+    display:grid; grid-auto-flow:column; grid-auto-columns:1fr;
     backdrop-filter:blur(10px);
   }
   nav.tabs button {
@@ -259,6 +259,10 @@
     justify-content:center; gap:3px; cursor:pointer; padding:0;
     transition:color .15s;
   }
+  /* The owner's tab is hidden with the `hidden` attribute, and `display:flex`
+     above outranks the browser's own `[hidden]{display:none}` -- so without this
+     line a friend sees "صفقاتي" and taps into an empty book. */
+  nav.tabs button[hidden] { display:none; }
   nav.tabs button .i { font-size:19px; line-height:1; }
   nav.tabs button.on { color:var(--gold); }
   nav.tabs button.on .i { transform:translateY(-1px); }
@@ -390,7 +394,25 @@
     <div class="mapwrap"><iframe id="mapframe" data-src="/map" title="خريطة AYZR"></iframe></div>
   </section>
 
-  <!-- ============ 6. صفقاتي (للمالك وحده) ============ -->
+  <!-- ============ 6. الصفقات (للجميع) ============ -->
+  <section class="tab" id="t-trades">
+    <div class="box">
+      <h2><span class="ico">📊</span> الصفقات</h2>
+      <div class="sub" style="margin-bottom:10px">كل صفقة يفتحها المكتب — مفتوحة هلّق ومغلقة. بتنسكّر لحالها عند الهدف أو الوقف.</div>
+      <div class="mineEq">
+        <div class="eqL">السجل</div>
+        <div class="eqV" id="pubRate">—</div>
+        <div class="eqS" id="pubStat"></div>
+      </div>
+      <div class="mineTabs">
+        <button class="mt on" id="pOpen" type="button">مفتوحة</button>
+        <button class="mt" id="pClosed" type="button">مغلقة</button>
+      </div>
+      <div id="pubList"><div class="empty"><span class="spin"></span>عم أقرأ الدفتر…</div></div>
+    </div>
+  </section>
+
+  <!-- ============ 7. صفقاتي (للمالك وحده) ============ -->
   <section class="tab" id="t-mine">
     <div class="box">
       <h2><span class="ico">📊</span> صفقاتي</h2>
@@ -416,7 +438,8 @@
   <button data-t="adv" onclick="go('adv')"><span class="i">🧠</span>المستشار</button>
   <button data-t="invest" onclick="go('invest')"><span class="i">💼</span>الاستثمار</button>
   <button data-t="map" onclick="go('map')"><span class="i">🗺️</span>الخريطة</button>
-  <button data-t="mine" id="navMine" onclick="go('mine')" hidden><span class="i">📊</span>صفقاتي</button>
+  <button data-t="trades" onclick="go('trades')"><span class="i">📊</span>الصفقات</button>
+  <button data-t="mine" id="navMine" onclick="go('mine')" hidden><span class="i">🔐</span>صفقاتي</button>
 </nav>
 
 <script>
@@ -438,6 +461,9 @@ if (_want && document.getElementById("t-" + _want)) {
 
 /* ---------- tabs ---------- */
 function go(t){
+  // A tab can be REMOVED (the owner's book, for a friend). Falling back to the
+  // home tab beats a blank page that looks like the app failed.
+  if (!document.getElementById("t-" + t)) t = "home";
   CUR_TAB = t;
   document.querySelectorAll(".tab").forEach(el =>
     el.classList.toggle("on", el.id === "t-" + t));
@@ -771,6 +797,100 @@ function paintMine(){
   }
 }
 
+/* ---------- the trades, for everyone ----------
+ * The audience is told in Telegram that a trade opened and how it ended, so the
+ * same rows belong on the app they read. This reads `/book.json`, which is the
+ * panel's book cut down to the trade itself -- no balance, no note. The OWNER's
+ * own tab (`صفقاتي`) still reads `/panel/trades`, which is the only place the
+ * dollar figures live.
+ */
+let PUB = {open:[], closed:[]};
+let PTAB = "open";
+
+function pubCard(t){
+  const el = document.createElement("div");
+  el.className = "mcard";
+  const dir = t.direction === "long" ? "شراء 🟢" : "بيع 🔴";
+  if (t.status !== "open"){
+    const won = (t.r ?? 0) > 0;
+    el.classList.add(won ? "win" : "loss");
+    const why = {target:"✅ الهدف", stop:"❌ الوقف", manual:"🔒 يدوي"}[t.result]
+                || ("⚪ " + (t.result || "مغلقة"));
+    el.innerHTML =
+      '<div class="mrow"><span class="id">#' + t.id + '</span>' +
+      '<span>' + why + ' · ' + (t.r==null?"—":(t.r>=0?"+":"")+t.r.toFixed(2)+"R") +
+      '</span></div>' +
+      '<div class="mnums"><span>دخل <b>' + mPx(t.entry) + '</b></span>' +
+      '<span>خرج <b>' + mPx(t.exit_price) + '</b></span>' +
+      '<span>' + dir + '</span></div>';
+    return el;
+  }
+  const p = t.progress;
+  el.innerHTML =
+    '<div class="mrow"><span class="id">#' + t.id + ' · مفتوحة</span>' +
+    '<span>' + dir + '</span></div>' +
+    '<div class="mnums"><span>دخل <b>' + mPx(t.entry) + '</b></span>' +
+    '<span>وقف <b>' + mPx(t.stop) + '</b></span>' +
+    '<span>هدف <b>' + mPx(t.target) + '</b></span></div>' +
+    (p == null ? "" : '<div class="mbar"><div class="mfill' +
+      (t.r_now != null && t.r_now < 0 ? " neg" : "") +
+      '" style="width:' + Math.round(p*100) + '%"></div></div>') +
+    '<div class="mnums" style="margin-top:6px"><span>' +
+    (t.r_now == null ? "السعر ما وصل"
+      : "الآن " + (t.r_now>=0?"+":"") + t.r_now.toFixed(2) + "R") +
+    '</span><span>' + (t.planned_r==null ? ""
+      : "الهدف " + t.planned_r.toFixed(2) + "R") + '</span></div>';
+  return el;
+}
+
+function paintPub(){
+  const rows = PTAB === "open" ? PUB.open : PUB.closed;
+  const box = document.getElementById("pubList");
+  box.innerHTML = "";
+  const st = PUB.stats || {};
+  const rate = document.getElementById("pubRate");
+  const stat = document.getElementById("pubStat");
+  if (st.n){
+    rate.textContent = Math.round((st.win_rate || 0) * 100) + "%";
+    stat.textContent = st.wins + " ربح · " + st.losses + " خسارة" +
+      (st.total_r == null ? "" : " · " + (st.total_r>=0?"+":"") +
+        st.total_r.toFixed(1) + "R");
+  } else {
+    rate.textContent = "—";
+    stat.textContent = "ما في صفقات مسكّرة بعد";
+  }
+  if (!rows || !rows.length){
+    box.innerHTML = '<div class="empty">' +
+      (PTAB === "open" ? "ما في صفقة مفتوحة هلّق" : "ما في صفقات مغلقة بعد") +
+      '</div>';
+    return;
+  }
+  rows.forEach(t => box.appendChild(pubCard(t)));
+}
+
+async function loadPub(){
+  try {
+    const r = await fetch("/book.json", {cache:"no-store",
+                                         headers:{Accept:"application/json"}});
+    if (!r.ok) return;
+    PUB = await r.json();
+    paintPub();
+  } catch(e) { /* the last good book stays; an empty one is not a claim */ }
+}
+
+document.getElementById("pOpen").addEventListener("click", () => {
+  PTAB = "open";
+  document.getElementById("pOpen").classList.add("on");
+  document.getElementById("pClosed").classList.remove("on");
+  paintPub();
+});
+document.getElementById("pClosed").addEventListener("click", () => {
+  PTAB = "closed";
+  document.getElementById("pClosed").classList.add("on");
+  document.getElementById("pOpen").classList.remove("on");
+  paintPub();
+});
+
 /* ---------- the owner's ads ----------
  * Shown to everyone who opens the app, but written only by the owner from his
  * panel. The box stays hidden when there is nothing to show, so a reader never
@@ -806,16 +926,29 @@ async function loadAds(){
   } catch(e) { /* no ads is the correct answer when the read fails */ }
 }
 
+let MINE_POLL = null;
 async function loadMine(){
   try {
     const r = await fetch("/panel/trades", {cache:"no-store",
                                             headers:{Accept:"application/json"}});
-    if (r.status === 401) return;      // a friend: no tab, no request loop
+    if (r.status === 401){ dropMine(); return; }   // a friend: no tab, no loop
     if (!r.ok) return;
     MINE = await r.json();
     document.getElementById("navMine").hidden = false;
     paintMine();
   } catch(e) { /* no tab is the correct answer when the read fails */ }
+}
+
+function dropMine(){
+  // A friend must not reach the owner's tab even by typing `?tab=mine`: the
+  // section is removed, not just its nav button, or the deep link opens an
+  // empty "my trades" page and looks like the book failed to load. The poll
+  // stops too -- a 401 every 30s is a request the server has to refuse forever.
+  if (MINE_POLL){ clearInterval(MINE_POLL); MINE_POLL = null; }
+  const sec = document.getElementById("t-mine");
+  if (sec) sec.remove();
+  const btn = document.getElementById("navMine");
+  if (btn) btn.remove();
 }
 
 document.getElementById("mOpen").addEventListener("click", () => {
@@ -853,8 +986,10 @@ setInterval(tickPrice, 5000);
 setInterval(load, 300000);   // the analysis refreshes every 5 minutes
 loadAds();
 setInterval(loadAds, 120000);   // an ad changes when he edits it, not on the tape's beat
+loadPub();
+setInterval(loadPub, 60000);   // the book moves when a trade opens or settles
 loadMine();
-setInterval(loadMine, 30000);  // the book moves when a trade settles, not on the tape's beat
+MINE_POLL = setInterval(loadMine, 30000);  // the book moves when a trade settles
 loadSeats();
 document.getElementById("vbtn").addEventListener("click", verify);
 

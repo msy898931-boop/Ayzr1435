@@ -43,7 +43,9 @@ self.addEventListener('fetch', (e) => {
   // Never cache the gate, and never cache a number.
   if (url.pathname === '/login' || url.pathname === '/gate' ||
       url.pathname === '/health' || url.pathname === '/map.json' ||
-      url.pathname === '/chart.json' || url.pathname === '/price') {
+      url.pathname === '/chart.json' || url.pathname === '/price' ||
+      url.pathname === '/book.json' || url.pathname === '/ads.json' ||
+      url.pathname === '/notify.json') {
     return;
   }
   // A page load: try the network, fall back to a shell so the icon opens.

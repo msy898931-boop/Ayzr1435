@@ -1968,3 +1968,27 @@ Detail for all of these lives in `MARKETDESK.md`; the daily log is `2026-11-02.m
   photo mirror swallowed the AttributeError. Fixed both: the test restores the
   global, and the mirror checks `hasattr`. Swallowed exceptions hide this class
   of bug -- print the type at minimum.
+
+## MarketDesk — the audience sees the book, the push says what happened (2026-11-17)
+
+- ⭐ **A book the audience was TOLD about must be a book they can READ.** Every
+  open/close was announced in Telegram, but `/app` had no public tab -- the only
+  book was the owner's `صفقاتي` behind `/panel/trades`. `book_public()` cuts
+  `trade_log()` to `BOOK_PUBLIC_KEYS`, `/book.json` serves it behind the gate,
+  and the app's `trades` tab reads it. One projection, so the page and the card
+  cannot quote different figures.
+- ⭐ **The balance is not published, on purpose.** `money`/`equity`/
+  `start_capital`/`note`/`line` are the owner's; a web page is screenshotted and
+  indexed. `STATS_PUBLIC_KEYS` keeps win rate, R, profit factor -- the scoreboard
+  -- and drops the dollars. The owner's own tab keeps reading `/panel/trades`.
+- ⭐ **A push is TOLD, never guessed.** `_note_event(kind,title,body,url)` +
+  `last_event()` feed `/notify.json`. The old payload read the newest OPEN trade,
+  so a CLOSE announced the next open trade as news. `_settle` must never record
+  an event (`restore_journal` replays closes through it).
+- ⭐ **A deep link must name a tab that EXISTS.** Every event said `tab=book`;
+  the section is `t-trades`, so every notification opened a blank tab.
+  `DeepLinkTest` now greps bot.py/app.py/app.html and asserts each `?tab=`
+  matches a real section.
+- ⚠ **`nav.tabs button{display:flex}` outranks `[hidden]`** -- the owner's tab
+  was visible to friends. Fixed with `button[hidden]{display:none}` + `dropMine()`
+  removing the section, button and poll on a 401.

@@ -270,12 +270,22 @@ def public_chart_json(force: bool = False) -> bytes:
 
 
 def _notify_payload() -> dict:
-    """The one open trade, as a notification body.
+    """What the phone is told, built from the event the desk just recorded.
 
-    Read from the SAME journal `_open_card` reads, so the alert and the card
-    cannot disagree. The newest OPEN row is the one the push is about: an empty
-    push is only a doorbell, and this is what it finds behind the door.
+    The worker fetches this when a push wakes it, so it must say WHAT happened.
+    It used to guess -- it read the newest OPEN trade -- and that guess was
+    wrong in the one case that matters: a trade that just CLOSED is no longer
+    open, so the phone announced the next open trade as if it were news, or said
+    "no open trade" at the exact moment the owner's trade ended.
+
+    Falls back to the book when nothing was recorded (a push that arrives after
+    a restart, or one sent before this process saw an event).
     """
+    ev = desk.last_event()
+    if ev.get("title"):
+        return {"title": ev["title"], "body": ev.get("body") or "",
+                "url": ev.get("url") or "/app?tab=trades",
+                "kind": ev.get("kind") or ""}
     try:
         op = desk.open_trades()
     except Exception as exc:  # noqa: BLE001 - a dead read must not 500 the worker
@@ -293,8 +303,8 @@ def _notify_payload() -> dict:
         parts.append(f"وقف {float(stop):.2f}")
     if target is not None:
         parts.append(f"هدف {float(target):.2f}")
-    return {"title": f"صفقة جديدة #{t['id']}", "body": " · ".join(parts),
-            "n": len(op), "url": "/app?tab=sig"}
+    return {"title": f"صفقة مفتوحة #{t['id']}", "body": " · ".join(parts),
+            "n": len(op), "url": "/app?tab=trades"}
 
 
 def chart_json(force: bool = False) -> bytes:
@@ -1020,6 +1030,14 @@ class Health(BaseHTTPRequestHandler):
             # keeps them off the open web, exactly like the market itself.
             self._send_raw(200, "application/json; charset=utf-8",
                            json.dumps({"ads": desk.ads_public()},
+                                      ensure_ascii=False).encode())
+            return
+        if path == "/book.json":
+            # The trades the audience was told about, for the app they read it
+            # on. Behind the same gate as the rest of the app, and cut down to
+            # the trade itself: the balance stays on the owner's panel.
+            self._send_raw(200, "application/json; charset=utf-8",
+                           json.dumps(desk.book_public(),
                                       ensure_ascii=False).encode())
             return
         if path == "/app":

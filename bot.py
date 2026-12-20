@@ -4321,6 +4321,11 @@ def add_ad(text: str, url: str = "", raw: bytes | None = None) -> tuple[bool, st
         save_ads(ads)
     if raw and image:
         _ad_upload(ad_id, raw, f"ad-{ad_id}.{ext}")
+    # A new ad is the owner SPEAKING to his readers, so every phone hears it --
+    # and it is not the market talking, so the desk's silence switch does not
+    # apply (`force`). A reader who muted the tape still wants the offer.
+    _note_event("ad", "📣 إعلان جديد", text[:120], "/app")
+    _push_doorbell(force=True)
     return True, "✅ انحط الإعلان — ظهر بالتطبيق."
 
 
@@ -6884,17 +6889,47 @@ def _parse(stamp: str | None):
         return None
 
 
-def _push_doorbell() -> None:
-    """Ring the owner's phone. Silent on every failure.
+_LAST_EVENT: dict = {}
+
+
+def _note_event(kind: str, title: str, body: str,
+                url: str = "/app?tab=trades") -> None:
+    """Remember what just happened, so the notification can SAY it.
+
+    The push is an empty doorbell: the worker wakes and asks `/notify.json` what
+    it missed. Without a recorded event that endpoint could only guess -- and it
+    guessed the newest OPEN trade, so the phone announced a trade as NEW at the
+    moment it closed. One event, written by the funnel that knows what happened.
+
+    In memory on purpose: a push that arrives after a restart falls back to the
+    book rather than replaying an event the owner has already read.
+    """
+    _LAST_EVENT.clear()
+    _LAST_EVENT.update({"kind": kind, "title": title, "body": body,
+                        "url": url, "at": _utcnow()})
+
+
+def last_event() -> dict:
+    """The last thing the desk told the phones about, or {} when nothing has
+    happened since this process started."""
+    return dict(_LAST_EVENT)
+
+
+def _push_doorbell(force: bool = False) -> None:
+    """Ring the phones. Silent on every failure.
 
     A push is a courtesy on top of the Telegram card, never a dependency: if the
     module is missing, the password is unset or the push service is down, the
     trade must still be recorded and the card must still go out. So this
     swallows everything and never blocks the desk -- the actual send runs in a
     thread (`notify_async`).
+
+    `force` bypasses the master silence switch. That switch exists to stop the
+    MARKET talking unprompted; an ad the owner just pressed "publish" on is a
+    human speaking, so silencing the desk must not silence him.
     """
     try:
-        if alerts_are_off():
+        if not force and alerts_are_off():
             return
         import push
         push.notify_async(os.environ.get("DESK_GATE_PASSWORD", "").strip())
@@ -6928,8 +6963,37 @@ def add_trade(direction, entry, stop, target=None, size=None, note=None,
     # through -- the desk's own trades, an armed plan, and a hand-recorded one --
     # so hooking here cannot miss one. `restore_journal` writes its rows with
     # raw SQL precisely so a restart does not replay the book as new alerts.
+    _note_event("open", f"صفقة جديدة #{tid}", _open_event_body(
+        direction, entry, stop, first))
     _push_doorbell()
     return tid
+
+
+def _open_event_body(direction, entry, stop, target) -> str:
+    """One line the phone can read without opening the app: the side and the
+    three prices, in the same shape the open card uses."""
+    side = "شراء 🟢" if direction == "long" else "بيع 🔴"
+    parts = [f"{side} · دخل {num(entry)}", f"وقف {num(stop)}"]
+    if target is not None:
+        parts.append(f"هدف {num(target)}")
+    return " · ".join(parts)
+
+
+def _plan_event_body(snap: dict) -> str:
+    """The plan push in one readable line: the side the desk reads and the
+    price it read it at. The full card is on Telegram and the app; a phone
+    notification that tried to repeat it would be a wall of text."""
+    bias = snap.get("bias")
+    sides: dict[str, str] = {"long": "شراء 🟢", "short": "بيع 🔴"}
+    side = sides.get(str(bias or ""), "حيادي ⚪")
+    live = snap.get("live")
+    parts = [side]
+    if live:
+        parts.append(f"السعر {num(live)}")
+    up, dn = snap.get("up"), snap.get("dn")
+    if up is not None and dn is not None:
+        parts.append(f"{up} صاعد · {dn} هابط")
+    return " · ".join(parts)
 
 
 def all_trades() -> list[sqlite3.Row]:
@@ -6943,6 +7007,9 @@ def open_trades() -> list[sqlite3.Row]:
 
 
 def _settle(tid, result, exit_price, r) -> None:
+    """Close a row. The event is recorded by the ANNOUNCERS, not here: a settle
+    is also what a restored backup does, and replaying yesterday's closes as
+    fresh notifications is the bug `desk_tick`'s "first look" rule exists for."""
     with closing(_conn()) as c:
         c.execute("UPDATE trades SET status='closed',result=?,exit_price=?,"
                   "r_multiple=?,closed_at=? WHERE id=?",
@@ -7045,6 +7112,42 @@ def trade_log(limit: int = TRADE_LOG_LIMIT) -> dict:
             "stats": stats("all")}
 
 
+# The columns of `trade_log` a READER may see. Everything else is the owner's
+# own bookkeeping: `money` and `equity` are his account balance, `note` is what
+# he wrote for himself, and `line` is the Telegram card's private wording.
+BOOK_PUBLIC_KEYS = ("id", "direction", "entry", "stop", "target", "status",
+                    "result", "exit_price", "r", "opened_at", "closed_at",
+                    "planned_r", "progress", "r_now")
+# Same rule for the record: wins, losses, R and win rate are the desk's public
+# scoreboard; the dollar figures are the balance behind it.
+STATS_PUBLIC_KEYS = ("n", "wins", "losses", "win_rate", "total_r",
+                     "expectancy_r", "profit_factor", "open")
+
+
+def book_public(limit: int = TRADE_LOG_LIMIT) -> dict:
+    """The trades the AUDIENCE follows, cut from `trade_log` -- not rebuilt.
+
+    The audience was told every trade opened and how it ended, so the same rows
+    belong on the app they read. They are cut from the one function that turns
+    the journal into data, so a row on the page and the same row in the chat
+    cannot quote different figures -- and a field added to the card appears here
+    only when it is named in `BOOK_PUBLIC_KEYS`.
+
+    What is NOT published is deliberate: `money` and `equity` are the owner's
+    account balance. The Telegram close card shows them to the people he chose;
+    a web page is copied, screenshotted and indexed, so the balance stays off it
+    while the trade itself -- which he did promise them -- goes on.
+    """
+    log = trade_log(limit)
+    st = log.get("stats") or {}
+    out: dict = {"open": [], "closed": [], "live": log.get("live"),
+                 "stats": {k: st.get(k) for k in STATS_PUBLIC_KEYS}}
+    for side in ("open", "closed"):
+        out[side] = [{k: row.get(k) for k in BOOK_PUBLIC_KEYS}
+                     for row in log.get(side) or []]
+    return out
+
+
 def open_trade(data: dict) -> tuple[bool, str]:
     """Record a trade from a surface that is not the chat, or say why not.
 
@@ -7102,7 +7205,47 @@ def open_trade(data: dict) -> tuple[bool, str]:
     msg = f"✅ انسجّلت الصفقة #{tid} — {d} دخل {num(entry)} · وقف {num(stop)}"
     if target is not None:
         msg += f" · هدف {num(target)}"
+    # The audience follows the book, not the way a row got into it. A trade the
+    # owner records from his panel is the SAME event as one the desk takes by
+    # itself, and the desk's own entries are announced -- so this one is too,
+    # or the app and the chat would tell two different stories about one book.
+    announce_open(tid, direction, entry, stop, target)
     return True, msg
+
+
+def announce_open(tid: int, direction, entry, stop, target=None,
+                  skip: tuple[str, ...] = ()) -> int:
+    """Tell everyone who follows the trades that `tid` just opened.
+
+    A hand-recorded trade has no `plan()` behind it -- no R:R, no ladder, no
+    stop rationale -- so the card states only what is actually known: the side
+    and the three prices. Inventing the rest would be the one thing a trade card
+    must never do.
+
+    `skip` names chats the caller is answering itself, the same rule
+    `close_trade` follows: the owner must not read the same event twice.
+    """
+    tg = _DESK_TG
+    if tg is None:
+        return 0
+    d = "شراء 🟢" if direction == "long" else "بيع 🔴"
+    lines = [f"🎯 <b>صفقة جديدة #{tid}</b>", f"{d} · دخول {num(entry)}",
+             f"🛡 الوقف {num(stop)}"]
+    if target is not None:
+        lines.append(f"🎯 الهدف {num(target)}")
+    lines.append("\n<i>سجّلها ورح يتابعها لحاله.</i>")
+    card = "\n".join(lines)
+    sent = 0
+    try:
+        allow = load_allow()
+        for c in _public_chats(allow):
+            if c in skip:
+                continue
+            if tg.send(c, card, menu_reply_kb(c)):
+                sent += 1
+    except Exception as exc:  # noqa: BLE001 - a failed send must not undo a trade
+        print(f"open announce skipped: {type(exc).__name__}", flush=True)
+    return sent
 
 
 def amend_trade(data: dict) -> tuple[bool, str]:
@@ -7837,8 +7980,12 @@ def parse_trade(text: str) -> dict | str:
             "target": nums.get("target"), "size": nums.get("size")}
 
 
-def record_trade(text: str) -> str:
-    """Parse a trade line and store it in the journal."""
+def record_trade(text: str, skip: tuple[str, ...] = ()) -> str:
+    """Parse a trade line and store it in the journal.
+
+    `skip` names chats the caller answers itself, so the audience card does not
+    land on the owner's screen twice -- the same rule `close_trade` follows.
+    """
     got = parse_trade(text)
     if isinstance(got, str):
         return got
@@ -7854,6 +8001,10 @@ def record_trade(text: str) -> str:
     if pr is not None and pr < 1.0:
         out.append(f"⚠️ المضاعف {pr:.2f}R أقل من 1 — خاطرة أكبر من المكسب.")
     out.append("\n<i>رح أتابعها وأسجّل نتيجتها لما تنحسم.</i>")
+    # The audience follows the book, so a hand-recorded entry is announced just
+    # like a desk entry -- otherwise the app shows a trade nobody was told about.
+    announce_open(tid, got["direction"], got["entry"], got["stop"],
+                  got.get("target"), skip)
     return "\n".join(out)
 
 
@@ -9627,7 +9778,7 @@ def handle(tg: Telegram, upd: dict, allow: set[str]) -> str | None:
         return action
     try:
         if action == "trade":
-            out = record_trade(text)
+            out = record_trade(text, skip=(chat,))
         elif action == "close":
             sel = _close_id_or_hint(text)
             # `close_trade` announces to the audience itself, so the chat that
@@ -9940,8 +10091,21 @@ def announce_close(t, skip: tuple[str, ...] = ()) -> int:
                 sent += 1
     except Exception as exc:  # noqa: BLE001 - a failed send must not undo a close
         print(f"close announce skipped: {type(exc).__name__}", flush=True)
+    _note_event("close", f"انحسمت الصفقة #{t['id']}",
+                _close_event_body(t), "/app?tab=trades")
     _push_doorbell()
     return sent
+
+
+def _close_event_body(t) -> str:
+    """The closure in the words the phone needs: what ended it and at what."""
+    why = {"target": "✅ الهدف", "stop": "❌ الوقف",
+           "manual": "🔒 إغلاق يدوي"}.get(t["result"], "مغلقة")
+    d = "شراء 🟢" if t["direction"] == "long" else "بيع 🔴"
+    parts = [f"{d} · {why}", f"خرج {num(t['exit_price'])}"]
+    if t["r_multiple"] is not None:
+        parts.append(f"{t['r_multiple']:+.2f}R")
+    return " · ".join(parts)
 
 
 def announce_amend(t, note: str) -> int:
@@ -9962,6 +10126,7 @@ def announce_amend(t, note: str) -> int:
                 sent += 1
     except Exception as exc:  # noqa: BLE001
         print(f"amend announce skipped: {type(exc).__name__}", flush=True)
+    _note_event("amend", f"انعدّلت الصفقة #{t['id']}", note, "/app?tab=trades")
     _push_doorbell()
     return sent
 
@@ -12498,6 +12663,13 @@ def desk_tick(tg: Telegram, allow: set[str], seen: dict) -> None:
             if st != "open" and t["result"] != "manual":
                 for c in _public_chats(allow):
                     tg.send(c, _close_card(t))
+                # The desk's OWN stop/target close is a phone event too. The
+                # manual path rings through `announce_close`; this branch is the
+                # one that never did, so a trade that ended by itself was silent
+                # on every phone even though the audience got the card.
+                _note_event("close", f"انحسمت الصفقة #{t['id']}",
+                            _close_event_body(t), "/app?tab=trades")
+                _push_doorbell()
     # In-trade monitoring runs AFTER settle, so it never narrates a trade that
     # this same cycle just closed.
     note = trade_watch(seen)
@@ -12745,6 +12917,13 @@ def ayzr_plan_loop(tg: Telegram, stop: threading.Event | None = None) -> None:
                                 else ayzr.plan_section(snap))
                         for chat in chats:
                             tg.send(chat, text, menu_reply_kb(chat))
+                        # The plan is one of the things the audience is told
+                        # about, so it rings the phones too -- otherwise the one
+                        # message that says "here is today's plan" was the only
+                        # shared event that stayed silent.
+                        _note_event("plan", "📋 خطة AYZR", _plan_event_body(snap),
+                                    "/app?tab=sig")
+                        _push_doorbell()
                         last_bias = bias
                         atr = snap.get("a1h") or atr
                         last_px = snap.get("live") or px
