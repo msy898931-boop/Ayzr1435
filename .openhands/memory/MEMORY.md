@@ -1272,6 +1272,20 @@ Detail for all of these lives in `MARKETDESK.md`; the daily log is `2026-11-02.m
 - `trade_log()` مصدر البيانات الوحيد (نفس `_planned_r`/`_money`/`_line` تبع الكروت)،
   و`progress` = `None` بلا هدف — شريط مخمّن كذبة. الاختبارات 761 (+16)، منشور `52428a5`.
 
+## MarketDesk — the ad strip (2026-11-17)
+
+- ⭐ **The owner's ad gets the top of the page WITHOUT eating the trade.** `#adStrip`
+  (one line, newest ad, thumbnail) sits above `#b-best`; the full `#b-ads` box sits
+  under it and stays COLLAPSED. `loadAds()` paints the strip and must never set
+  `box.hidden = false`; only `toggleAds()` opens it. Measured in a browser:
+  `bestTop=178` at load, `309` after a tap. No ad → the strip hides too.
+- ⚠ **NEVER run `app.main()` locally to preview a page.** It starts a second
+  Telegram long-poll on the LIVE token (409s the owner's real bot) and restores the
+  real journal. Preview a STATIC copy of `app.html` via `http.server` with `fetch`
+  stubbed before the page script runs. Bind `0.0.0.0` or the preview host 502s.
+- ⚠ A `\U0001F4E3` escape in a JS string literal renders as literal text — put the
+  real emoji in `app.html`'s JS.
+
 ## MarketDesk — the archive the owner sent (2026-11-12)
 
 - ⭐ **A `work-1-*` download link is a SESSION host — it dies with the sandbox
