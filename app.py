@@ -1178,12 +1178,43 @@ class Health(BaseHTTPRequestHandler):
                              # secured and laddered.
                              "plans_only": ("on" if desk.PLANS_ONLY else "off"),
                              "rest_min": desk.REST_MINUTES,
-                             "secure": ("on" if desk.SECURE_ON else "off")})
+                             "secure": ("on" if desk.SECURE_ON else "off"),
+                             # The charts are drawn on demand and sent as
+                             # photos, so a 200 here proves nothing about them:
+                             # a renderer that only fails inside the upload
+                             # fails in front of the owner. This draws all the
+                             # pictures ONCE per process and reports the result,
+                             # so "the server can draw" is checkable from
+                             # outside. Cached: a rebuild costs ~1s.
+                             "charts": _charts_probe()})
         else:
             self._send(404, {"error": "not found"})
 
     def log_message(self, *args) -> None:  # keep Render's log readable
         pass
+
+
+_CHARTS_PROBE: dict | None = None
+
+
+def _charts_probe() -> dict:
+    """Did the renderer actually draw on THIS host? Cached for the process.
+
+    Returns the picture count and total bytes, or the exception name -- the
+    same "trust only ok" rule `--selftest` applies to the token. Nothing is
+    sent; this only proves the stdlib renderer runs where the bot runs.
+    """
+    global _CHARTS_PROBE
+    if _CHARTS_PROBE is not None:
+        return _CHARTS_PROBE
+    try:
+        import chart_img
+        imgs = chart_img.build(chart_img.gather())
+        _CHARTS_PROBE = {"ok": True, "images": len(imgs),
+                         "kb": sum(len(i["png"]) for i in imgs) // 1024}
+    except Exception as exc:  # noqa: BLE001 - a diagnostic must not crash
+        _CHARTS_PROBE = {"ok": False, "error": type(exc).__name__}
+    return _CHARTS_PROBE
 
 
 def warmer_loop(stop: threading.Event) -> None:
