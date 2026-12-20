@@ -59,6 +59,13 @@ BIQUOTE = "https://biquote.io"
 UA = "Mozilla/5.0 (compatible; MarketDeskBot/1.0)"
 SYMBOL = os.environ.get("DESK_SYMBOL", "XAUUSD")
 
+# The desk's ONE Telegram client, published by start_desk so a surface that is
+# not the poller (the web panel's close and amend) can announce on the same
+# channel the cards already use. It is a handle, not a second bot: nothing here
+# opens a connection, and it stays None until an entry point actually starts a
+# desk, so a read-only server or a test announces nothing rather than crashing.
+_DESK_TG = None
+
 # On a free host the filesystem is ephemeral, so the journal would die with the
 # container. Telegram is the free, permanent store already in reach: the journal
 # is uploaded as a document and pinned, and restored from that pin at startup.
@@ -81,6 +88,19 @@ SEATS_PATH = DATA / "seats.json"
 SEAT_CAP = int(os.environ.get("DESK_SEAT_CAP", "50") or "50")
 # The owner's last daily-log date. Persisted so a restart cannot resend a day.
 DAILY_PATH = DATA / "daily.json"
+
+# The ads the owner runs on the app. A list of {id, text, url, image, active,
+# added_at}. Kept on disk AND carried in the pinned backup, for the same reason
+# every other small state is: a free Render container has no disk, so an ad the
+# owner wrote would vanish on the next restart -- and an ad that disappears
+# without a word is worse than one he never placed.
+ADS_PATH = DATA / "ads.json"
+# The image bytes live beside it, one file per ad. They are NOT in ads.json:
+# a phone photo base64'd into a JSON blob that rides a Telegram document would
+# make the backup megabytes long and re-upload it on every edit.
+ADS_IMG_DIR = DATA / "ads"
+ADS_MAX_IMG = 4 * 1024 * 1024        # one photo, not a video
+ADS_MAX = 12                          # more than a screenful is not an ad, it is a wall
 
 # The people the bot serves from the start. Anyone else who sends /start is
 # added to allow.json when DESK_AUTO_ADD is on -- the bot is private, but adding
@@ -4170,6 +4190,239 @@ def seat_counts() -> dict:
             "copy": max(0, SEAT_CAP - len(s["copy"]))}
 
 
+# ---------------------------------------------------------------------------
+# The ads the owner runs on the app.
+#
+# A small list of cards: a headline, optional link, optional photo. The owner
+# writes them from his panel; everyone who opens the app sees the active ones.
+#
+# Two storage decisions worth knowing:
+#   * The list is a JSON file carried in the pinned backup, like every other
+#     small state -- a free Render container has no disk.
+#   * The PHOTO is not in that JSON. A phone photo base64'd into the blob would
+#     make the pinned document megabytes long and re-upload it on every trade
+#     that closed. Instead the bytes go to disk AND to Telegram as a document,
+#     and the ad keeps the returned `file_id`: Telegram keeps the file, so the
+#     photo survives a restart that wipes the disk, and the backup stays small.
+# ---------------------------------------------------------------------------
+_ADS_LOCK = threading.Lock()
+_AD_IMG_CACHE: dict[str, bytes] = {}
+
+# What a browser is allowed to show as an image. Checked by MAGIC BYTES, not by
+# the name the uploader gave the file: a `.jpg` can hold anything, and serving
+# an attacker's bytes from the app's own origin is the one thing a photo field
+# must never do.
+_AD_MAGIC = (
+    (b"\x89PNG\r\n\x1a\n", "image/png", "png"),
+    (b"\xff\xd8\xff", "image/jpeg", "jpg"),
+    (b"GIF87a", "image/gif", "gif"),
+    (b"GIF89a", "image/gif", "gif"),
+)
+_AD_WEBP = (b"RIFF", b"WEBP")
+
+
+def _sniff_image(raw: bytes) -> tuple[str, str] | None:
+    """(mime, ext) for a real image, or None. Magic bytes only."""
+    for magic, mime, ext in _AD_MAGIC:
+        if raw.startswith(magic):
+            return mime, ext
+    if len(raw) > 12 and raw.startswith(_AD_WEBP[0]) and raw[8:12] == _AD_WEBP[1]:
+        return "image/webp", "webp"
+    return None
+
+
+def load_ads() -> list[dict]:
+    """Every ad, newest first. A corrupt file reads as no ads, never a crash."""
+    try:
+        blob = json.loads(ADS_PATH.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        return []
+    rows = blob.get("ads") if isinstance(blob, dict) else blob
+    if not isinstance(rows, list):
+        return []
+    out = []
+    for r in rows:
+        if isinstance(r, dict) and r.get("text"):
+            out.append({"id": str(r.get("id") or ""),
+                        "text": str(r.get("text") or "")[:280],
+                        "url": str(r.get("url") or "")[:500],
+                        "image": str(r.get("image") or ""),
+                        "mime": str(r.get("mime") or ""),
+                        "file_id": str(r.get("file_id") or ""),
+                        "active": bool(r.get("active", True)),
+                        "added_at": str(r.get("added_at") or "")})
+    return out
+
+
+def save_ads(ads: list[dict]) -> None:
+    ADS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = ADS_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"ads": ads}, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(ADS_PATH)
+
+
+def ads_public() -> list[dict]:
+    """The ads the APP shows: active ones only, with a usable image URL.
+
+    The file_id is never handed to a browser -- it is a handle into the bot's
+    own Telegram storage, and publishing it would let anyone fetch the file
+    without the gate.
+    """
+    out = []
+    for a in load_ads():
+        if not a["active"]:
+            continue
+        out.append({"id": a["id"], "text": a["text"], "url": a["url"],
+                    "has_image": bool(a["image"] or a["file_id"])})
+    return out
+
+
+def _ad_index(ads, ad_id) -> int:
+    for i, a in enumerate(ads):
+        if a["id"] == str(ad_id):
+            return i
+    return -1
+
+
+def add_ad(text: str, url: str = "", raw: bytes | None = None) -> tuple[bool, str]:
+    """Place an ad. `raw` is the optional photo, already read into memory."""
+    text = " ".join((text or "").split())[:280]
+    if len(text) < 3:
+        return False, "نص الإعلان قصير — اكتب سطراً على الأقل."
+    url = (url or "").strip()[:500]
+    if url and not url.lower().startswith(("http://", "https://")):
+        return False, "الرابط لازم يبدأ بـ http:// أو https://"
+    mime, ext = ("", "")
+    if raw:
+        if len(raw) > ADS_MAX_IMG:
+            return False, (f"الصورة كبيرة ({len(raw) // 1024} كيلو) — "
+                           f"الحد {ADS_MAX_IMG // (1024 * 1024)} ميغا.")
+        sniffed = _sniff_image(raw)
+        if sniffed is None:
+            return False, "الملف مش صورة — بدنا JPG أو PNG أو WebP أو GIF."
+        mime, ext = sniffed
+    with _ADS_LOCK:
+        ads = load_ads()
+        if len(ads) >= ADS_MAX:
+            return False, f"في {ADS_MAX} إعلان — احذف واحد قبل ما تضيف."
+        ad_id = uuid.uuid4().hex[:10]
+        image = ""
+        if raw:
+            try:
+                ADS_IMG_DIR.mkdir(parents=True, exist_ok=True)
+                image = f"{ad_id}.{ext}"
+                (ADS_IMG_DIR / image).write_bytes(raw)
+            except OSError as exc:
+                print(f"ad image write failed: {exc}", flush=True)
+                image = ""
+        ads.insert(0, {"id": ad_id, "text": text, "url": url, "image": image,
+                       "mime": mime, "file_id": "", "active": True,
+                       "added_at": _utcnow()})
+        save_ads(ads)
+    if raw and image:
+        _ad_upload(ad_id, raw, f"ad-{ad_id}.{ext}")
+    return True, "✅ انحط الإعلان — ظهر بالتطبيق."
+
+
+def _ad_upload(ad_id: str, raw: bytes, name: str) -> None:
+    """Keep a second copy of the photo in Telegram, so a wiped disk is survivable.
+
+    Silent on failure: the ad is already placed and readable from disk, and a
+    photo that could not be mirrored is not a reason to refuse the ad. If it
+    DOES fail and the disk is later wiped, the ad shows text-only rather than
+    breaking the page.
+    """
+    tg = _DESK_TG
+    # `hasattr` rather than a plain None check: this is a best-effort mirror on
+    # a path the owner is waiting on, so a client that is not a client (a stub
+    # in a test, a half-initialised global) must be skipped, not raise.
+    if tg is None or not hasattr(tg, "send_document"):
+        return
+    try:
+        chat = _backup_chat()
+        res = tg.send_document(chat, name, raw) or {}
+        fid = ""
+        doc = res.get("document") if isinstance(res, dict) else None
+        if isinstance(doc, dict):
+            fid = str(doc.get("file_id") or "")
+        elif isinstance(res, dict):
+            for ph in (res.get("photo") or []):
+                if isinstance(ph, dict) and ph.get("file_id"):
+                    fid = str(ph["file_id"])
+        if fid:
+            with _ADS_LOCK:
+                ads = load_ads()
+                i = _ad_index(ads, ad_id)
+                if i >= 0:
+                    ads[i]["file_id"] = fid
+                    save_ads(ads)
+    except Exception as exc:  # noqa: BLE001 - a mirror copy is best-effort
+        print(f"ad image mirror skipped: {type(exc).__name__}", flush=True)
+
+
+def ad_image(ad_id: str) -> tuple[bytes, str] | None:
+    """(bytes, mime) for an ad's photo, from disk or from Telegram's copy."""
+    ads = load_ads()
+    i = _ad_index(ads, ad_id)
+    if i < 0:
+        return None
+    a = ads[i]
+    cached = _AD_IMG_CACHE.get(a["id"])
+    if cached:
+        return cached, a["mime"] or "image/jpeg"
+    if a["image"]:
+        try:
+            raw = (ADS_IMG_DIR / a["image"]).read_bytes()
+            sniffed = _sniff_image(raw)
+            if sniffed:
+                _AD_IMG_CACHE[a["id"]] = raw
+                return raw, sniffed[0]
+        except OSError:
+            pass
+    tg = _DESK_TG
+    if a["file_id"] and tg is not None and hasattr(tg, "file_bytes"):
+        try:
+            raw = tg.file_bytes(a["file_id"])
+            if raw:
+                sniffed = _sniff_image(raw)
+                if sniffed:
+                    _AD_IMG_CACHE[a["id"]] = raw
+                    return raw, sniffed[0]
+        except Exception as exc:  # noqa: BLE001
+            print(f"ad image fetch skipped: {type(exc).__name__}", flush=True)
+    return None
+
+
+def set_ad_active(ad_id: str, active: bool) -> tuple[bool, str]:
+    """Show or hide an ad without deleting it -- a campaign he pauses."""
+    with _ADS_LOCK:
+        ads = load_ads()
+        i = _ad_index(ads, ad_id)
+        if i < 0:
+            return False, "ما في هيك إعلان."
+        ads[i]["active"] = bool(active)
+        save_ads(ads)
+    return True, "✅ ظهر الإعلان" if active else "⏸️ انخبّى الإعلان"
+
+
+def delete_ad(ad_id: str) -> tuple[bool, str]:
+    """Remove an ad and its photo."""
+    with _ADS_LOCK:
+        ads = load_ads()
+        i = _ad_index(ads, ad_id)
+        if i < 0:
+            return False, "ما في هيك إعلان."
+        gone = ads.pop(i)
+        save_ads(ads)
+    _AD_IMG_CACHE.pop(gone["id"], None)
+    if gone["image"]:
+        try:
+            (ADS_IMG_DIR / gone["image"]).unlink()
+        except OSError:
+            pass
+    return True, "🗑️ انحذف الإعلان."
+
+
 def reserve_seat(kind: str, name: str, phone: str, email: str = "") -> dict:
     """Take one reservation. Returns {"ok", "left"} or {"ok": False, "error"}.
 
@@ -6852,6 +7105,107 @@ def open_trade(data: dict) -> tuple[bool, str]:
     return True, msg
 
 
+def amend_trade(data: dict) -> tuple[bool, str]:
+    """Move the stop or the target on an OPEN trade, or say why not.
+
+    The owner's override on a position he is already holding -- the way to cut
+    risk, lock a profit, or take a nearer target. It is deliberately narrower
+    than editing the row: the entry is NOT amendable (R is measured against it,
+    so moving it would rewrite history), the direction is not, and neither is a
+    closed trade.
+
+    The rule is about the LIVE price, not the entry. A stop past the entry is a
+    locked profit, not an error -- trailing one there is most of the reason to
+    amend at all -- but a stop or target already on the wrong side of the
+    MARKET means the position is out the moment the desk looks, and that is
+    `close`'s job, not something a typo in a stop field should achieve.
+    Everything is written to `stop`/`target` only -- the planned risk stays
+    `init_stop`, so a secured trade keeps reporting against the risk it was
+    actually taken at.
+    """
+    try:
+        tid = int(str(data.get("id") or "").strip())
+    except (TypeError, ValueError):
+        return False, "ما في رقم صفقة مفهوم."
+    rows = [t for t in all_trades() if t["id"] == tid]
+    if not rows:
+        return False, f"ما في صفقة رقم #{tid}."
+    t = rows[0]
+    if t["status"] != "open":
+        return False, f"الصفقة #{tid} مسكّرة — ما بتنعدّل."
+
+    long = t["direction"] == "long"
+    new_stop = data.get("stop")
+    new_target = data.get("target")
+    if new_stop in (None, "") and new_target in (None, ""):
+        return False, "ما في شي للتعديل — دخّل وقف أو هدف."
+    try:
+        new_stop = float(str(new_stop)) if new_stop not in (None, "") else None
+        new_target = float(str(new_target)) if new_target not in (None, "") else None
+    except (TypeError, ValueError):
+        return False, "الأرقام مش مفهومة."
+
+    if new_stop is not None and new_stop <= 0:
+        return False, "الوقف لازم يكون أكبر من صفر."
+    if new_target is not None and new_target <= 0:
+        return False, "الهدف لازم يكون أكبر من صفر."
+
+    # An OPEN trade is not a new one: a stop past the entry is not an error, it
+    # is a locked profit, and trailing one there is the whole point of amending.
+    # So the rule is about the LIVE price, not the entry -- a stop already on
+    # the wrong side of the market means the position is out the moment the desk
+    # looks, which is what `close` is for and must not be reached by a typo in
+    # a stop field.
+    try:
+        live = float(quote().get("mid") or 0)
+    except Exception:  # noqa: BLE001 - a dead feed must not block the write
+        live = 0.0
+    if live > 0:
+        if new_stop is not None:
+            past = (new_stop >= live) if long else (new_stop <= live)
+            if past:
+                return False, (f"الوقف ورا السعر الحالي ({num(live)}) — "
+                               "الصفقة رح تنسكّر فوراً. استعمل «سكّر» بدلها.")
+        if new_target is not None:
+            hit = (new_target <= live) if long else (new_target >= live)
+            if hit:
+                return False, (f"الهدف ورا السعر الحالي ({num(live)}) — "
+                               "بينضرب فوراً. تأكد من الرقم.")
+        for label, val in (("الوقف", new_stop), ("الهدف", new_target)):
+            if val is None:
+                continue
+            far = abs(val - live) / live
+            if far > MAX_ENTRY_DRIFT:
+                return False, (f"{label} بعيد {far * 100:.0f}% عن السوق "
+                               f"({num(live)}) — تأكد من الرقم.")
+
+    sets, vals = [], []
+    if new_stop is not None:
+        sets.append("stop=?")
+        vals.append(new_stop)
+    if new_target is not None:
+        sets.append("target=?")
+        vals.append(new_target)
+    with closing(_conn()) as c:
+        c.execute(f"UPDATE trades SET {', '.join(sets)} WHERE id=? "
+                  f"AND status='open'", (*vals, tid))
+        c.commit()
+    row = next(x for x in all_trades() if x["id"] == tid)
+    out = [f"✏️ انعدّلت الصفقة #{tid}"]
+    if new_stop is not None:
+        out.append(f"الوقف صار {num(new_stop)}")
+    if new_target is not None:
+        out.append(f"الهدف صار {num(new_target)}")
+    pr = _planned_r(row)
+    if pr is not None:
+        out.append(f"المضاعف {pr:.2f}R")
+    msg = " · ".join(out)
+    # The audience was told this trade opened; a stop that moved is news about
+    # a position they are following, so it is announced, not just recorded.
+    announce_amend(row, msg)
+    return True, msg
+
+
 def _planned_r(t):
     if t["target"] is None:
         return None
@@ -7000,9 +7354,20 @@ def _secure_on() -> bool:
 def _secure_stop(tid: int, entry: float) -> None:
     """Move the stop to breakeven: the rest of the position can no longer lose.
 
-    Only ever MOVES the stop in the trade's favour -- never back -- so a second
-    rung cannot undo the first one's protection.
+    Only ever MOVES the stop in the trade's favour -- never back. That used to
+    be a comment rather than a rule, and the difference started to matter the
+    moment the owner could amend a stop by hand: a stop he had already raised
+    ABOVE the entry (profit locked) would have been dragged back down to
+    breakeven by the next rung, silently giving his profit away.
     """
+    rows = [t for t in all_trades() if t["id"] == tid and t["status"] == "open"]
+    if not rows:
+        return
+    t = rows[0]
+    cur = float(t["stop"])
+    long = t["direction"] == "long"
+    if (cur >= entry) if long else (cur <= entry):
+        return                      # already at least as good as breakeven
     with closing(_conn()) as c:
         c.execute("UPDATE trades SET stop=? WHERE id=? AND status='open'",
                   (entry, tid))
@@ -8890,6 +9255,11 @@ def _dump_journal() -> dict:
             # reservation that lived only in a file would vanish on restart --
             # and a lost reservation is a customer who never hears back.
             "seats": load_seats(),
+            # The owner's ads, same reason as the seats: no disk on the free
+            # plan, and an ad he wrote must not vanish on a restart. Only the
+            # LIST rides here -- the photo is a Telegram file_id, which is a few
+            # bytes, not the image itself.
+            "ads": load_ads(),
             "plans": [dict(p) for p in PLANS],
             # Same reason as `seats`: no disk on the free plan. A push
             # subscription is the only thing that makes a phone ring, and
@@ -9067,6 +9437,14 @@ def restore_journal(tg: Telegram) -> int:
                               if isinstance(r, dict)],
                     "copy": [r for r in (seats.get("copy") or [])
                              if isinstance(r, dict)]})
+    # The ads, restored the same way and for the same reason. Guarded on the
+    # file being ABSENT: a backup taken before he paused an ad must not switch
+    # it back on at the next boot.
+    ads = blob.get("ads")
+    if isinstance(ads, list) and not ADS_PATH.exists():
+        keep = [a for a in ads if isinstance(a, dict) and a.get("text")]
+        if keep:
+            save_ads(keep)
     return n
 
 
@@ -9105,7 +9483,10 @@ def backup_loop(tg: Telegram, poll_s: int = 60,
                      # the pinned copy, or the next boot restores the old
                      # `allow` without the entry that blocks it.
                      DENY_PATH.stat().st_mtime
-                     if DENY_PATH.exists() else 0.0)
+                     if DENY_PATH.exists() else 0.0,
+                     # The ads too: an ad he placed or paused must reach the
+                     # pinned copy, or the next boot restores the old list.
+                     ADS_PATH.stat().st_mtime if ADS_PATH.exists() else 0.0)
             if stamp != last:
                 if backup_journal(tg):
                     last = stamp
@@ -9249,7 +9630,10 @@ def handle(tg: Telegram, upd: dict, allow: set[str]) -> str | None:
             out = record_trade(text)
         elif action == "close":
             sel = _close_id_or_hint(text)
-            out = sel if isinstance(sel, str) else close_trade(sel)
+            # `close_trade` announces to the audience itself, so the chat that
+            # pressed the button is skipped here -- otherwise he reads the same
+            # closure twice: once as the reply, once as the broadcast.
+            out = sel if isinstance(sel, str) else close_trade(sel, skip=(chat,))
         elif action == "who":
             out = card_who(tg)
         elif action == "settings" and not is_owner(chat):
@@ -9498,13 +9882,20 @@ def _close_card(t) -> str:
     return "\n".join(lines)
 
 
-def close_trade(tid: int, price: float | None = None) -> str:
+def close_trade(tid: int, price: float | None = None,
+                skip: tuple[str, ...] = ()) -> str:
     """Close an open trade by hand at the live price.
 
     The desk closes its own trades at the stop or the target; this is the
     owner's override -- the way to cut a doubled position. It is priced the
     desk's way (R against the planned risk) and recorded as 'manual', so the
     record never pretends a hand-close was a stop or a target.
+
+    A closure is a fact the audience follows (they were told the trade opened),
+    so it is ANNOUNCED from here rather than by whoever happened to trigger it.
+    That is what made the panel silent: the Telegram button sent its own reply
+    and the loop skipped manual closes to avoid a duplicate, so a close from the
+    page reached nobody. `skip` names chats the caller is answering itself.
     """
     rows = [t for t in all_trades() if t["id"] == tid]
     if not rows:
@@ -9523,7 +9914,56 @@ def close_trade(tid: int, price: float | None = None) -> str:
     d = 1 if t["direction"] == "long" else -1
     r = ((price - t["entry"]) * d / risk) if risk else None
     _settle(tid, "manual", price, r)
-    return _close_card(next(x for x in all_trades() if x["id"] == tid))
+    row = next(x for x in all_trades() if x["id"] == tid)
+    announce_close(row, skip)
+    return _close_card(row)
+
+
+def announce_close(t, skip: tuple[str, ...] = ()) -> int:
+    """Tell everyone who follows the trades that `t` closed. Returns how many
+    were reached.
+
+    Silent when the desk has no Telegram client -- a test, or a read-only server
+    that serves the map without polling. A missing client must not turn a close
+    into an exception, and it must not pretend it announced anything.
+    """
+    tg = _DESK_TG
+    if tg is None:
+        return 0
+    sent = 0
+    try:
+        allow = load_allow()
+        for c in _public_chats(allow):
+            if c in skip:
+                continue
+            if tg.send(c, _close_card(t), menu_reply_kb(c)):
+                sent += 1
+    except Exception as exc:  # noqa: BLE001 - a failed send must not undo a close
+        print(f"close announce skipped: {type(exc).__name__}", flush=True)
+    _push_doorbell()
+    return sent
+
+
+def announce_amend(t, note: str) -> int:
+    """Tell the audience a live trade's stop or target moved.
+
+    They were told the trade opened, so a stop that moved to breakeven is news
+    about a position they are following -- not bookkeeping they can be left out
+    of.
+    """
+    tg = _DESK_TG
+    if tg is None:
+        return 0
+    sent = 0
+    try:
+        allow = load_allow()
+        for c in _public_chats(allow):
+            if tg.send(c, note, menu_reply_kb(c)):
+                sent += 1
+    except Exception as exc:  # noqa: BLE001
+        print(f"amend announce skipped: {type(exc).__name__}", flush=True)
+    _push_doorbell()
+    return sent
 
 
 def _close_id_or_hint(text: str) -> int | str:
@@ -12049,8 +12489,12 @@ def desk_tick(tg: Telegram, allow: set[str], seen: dict) -> None:
             continue
         if st != was:
             seen[t["id"]] = st
-            # A manual close already sent its card from the button handler;
-            # announcing it here too would deliver the same closure twice.
+            # Every non-manual closure (the desk's own stop or target) is
+            # announced here. A MANUAL close is announced by `close_trade`
+            # itself, from whichever surface triggered it -- the chat button or
+            # the web panel -- so it is skipped here and nowhere else. The old
+            # rule skipped manual closes on the assumption that the button had
+            # already sent the card, which left a close from the page silent.
             if st != "open" and t["result"] != "manual":
                 for c in _public_chats(allow):
                     tg.send(c, _close_card(t))
@@ -12358,6 +12802,8 @@ def start_desk(tg: Telegram, stop: threading.Event | None = None,
     restart the process itself (Fly, a VPS) leaves it off.
     """
     allow = load_allow()
+    global _DESK_TG
+    _DESK_TG = tg
     jobs: list[tuple[str, Callable[..., None], tuple]] = [
         ("desk", desk_loop, (tg, allow, 2, stop)),
         ("backup", backup_loop, (tg, 60, stop))]

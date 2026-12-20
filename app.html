@@ -185,6 +185,18 @@
   .cta h3 { margin:0 0 6px; font-size:16px; color:var(--gold); }
   .cta p { margin:0 0 4px; font-size:12.5px; color:var(--mut); }
 
+  /* ---- the owner's ads ---- */
+  .adlist { display:flex; flex-direction:column; gap:10px; }
+  .ad { border:1px solid var(--line); border-radius:12px; overflow:hidden;
+    background:var(--card2); text-decoration:none; color:inherit;
+    display:block; }
+  .ad img { display:block; width:100%; max-height:220px; object-fit:cover;
+    background:var(--card); }
+  .ad .adtxt { padding:11px 13px; font-size:13.5px; line-height:1.55;
+    white-space:pre-wrap; word-break:break-word; }
+  .ad .adgo { display:inline-block; margin-top:7px; font-size:12px;
+    color:var(--gold); font-weight:600; }
+
   /* ---- advisor chat ---- */
   .chat { display:flex; flex-direction:column; gap:9px; min-height:180px;
     max-height:52vh; overflow-y:auto; padding:4px 2px; }
@@ -277,6 +289,11 @@
     <div class="box" id="b-best">
       <h2><span class="ico">🎯</span> أفضل صفقة الآن</h2>
       <div class="empty"><span class="spin"></span>عم أقرأ السوق…</div>
+    </div>
+
+    <div class="box" id="b-ads" hidden>
+      <h2><span class="ico">📣</span> عروض وإعلانات</h2>
+      <div id="adList" class="adlist"></div>
     </div>
 
     <div class="box" id="b-zones">
@@ -754,6 +771,41 @@ function paintMine(){
   }
 }
 
+/* ---------- the owner's ads ----------
+ * Shown to everyone who opens the app, but written only by the owner from his
+ * panel. The box stays hidden when there is nothing to show, so a reader never
+ * meets an empty "advertisements" heading.
+ *
+ * The link is set with `rel="noopener noreferrer"`: an ad URL is the one string
+ * on this page the owner did not type into the code, so it must not be able to
+ * reach back into the window it was opened from.
+ */
+async function loadAds(){
+  try {
+    const r = await fetch("/ads.json", {cache:"no-store"});
+    if (!r.ok) return;
+    const d = await r.json();
+    const ads = (d && d.ads) || [];
+    const box = document.getElementById("b-ads");
+    const list = document.getElementById("adList");
+    if (!ads.length){ box.hidden = true; list.innerHTML = ""; return; }
+    list.innerHTML = ads.map(a => {
+      const inner =
+        (a.has_image
+          ? '<img src="/ad-image/' + encodeURIComponent(a.id) + '" alt="" loading="lazy">'
+          : '') +
+        '<div class="adtxt">' + esc(a.text) +
+        (a.url ? '<div class="adgo">اعرف أكثر ←</div>' : '') +
+        '</div>';
+      return a.url
+        ? '<a class="ad" href="' + esc(a.url) + '" target="_blank" ' +
+          'rel="noopener noreferrer">' + inner + '</a>'
+        : '<div class="ad">' + inner + '</div>';
+    }).join("");
+    box.hidden = false;
+  } catch(e) { /* no ads is the correct answer when the read fails */ }
+}
+
 async function loadMine(){
   try {
     const r = await fetch("/panel/trades", {cache:"no-store",
@@ -799,6 +851,8 @@ load();
 tickPrice();
 setInterval(tickPrice, 5000);
 setInterval(load, 300000);   // the analysis refreshes every 5 minutes
+loadAds();
+setInterval(loadAds, 120000);   // an ad changes when he edits it, not on the tape's beat
 loadMine();
 setInterval(loadMine, 30000);  // the book moves when a trade settles, not on the tape's beat
 loadSeats();

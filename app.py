@@ -22,6 +22,7 @@ that pin at startup. Telegram is the durable store here.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -475,6 +476,15 @@ class Health(BaseHTTPRequestHandler):
         if path == "/panel/trades":
             self._send_raw(200, "application/json; charset=utf-8", trades_json())
             return
+        if path == "/panel/ads":
+            # The owner's view of his own ads: paused ones included, plus the
+            # image filename so the panel can show the photo it stored. This is
+            # a different payload from the public `/ads.json` on purpose -- the
+            # page needs to see what he switched OFF.
+            self._send_raw(200, "application/json; charset=utf-8",
+                           json.dumps({"ads": desk.load_ads()},
+                                      ensure_ascii=False).encode())
+            return
         try:
             with open(PANEL_PATH, "rb") as fh:
                 self._send_raw(200, "text/html; charset=utf-8", fh.read())
@@ -523,15 +533,7 @@ class Health(BaseHTTPRequestHandler):
         The validation and the insert both live in `desk.open_trade`, the same
         door the chat uses -- the page cannot accept a trade the chat refuses.
         """
-        if not OWNER_KEY:
-            self._send(503, {"error": "لوحة التحكم مطفّية — ما في مفتاح مضبوط"})
-            return
-        if not _owner_ok(self._owner_cookie()):
-            self._send(401, {"error": "login required"})
-            return
-        ctype = (self.headers.get("Content-Type") or "").lower()
-        if "application/json" not in ctype:
-            self._send(415, {"error": "لازم JSON"})
+        if not self._owner_write_allowed():
             return
         body = self._json_body()
         if body is None:
@@ -548,6 +550,168 @@ class Health(BaseHTTPRequestHandler):
             return
         self._send_raw(200, "application/json; charset=utf-8",
                        json.dumps({"ok": True, "message": msg,
+                                   "book": json.loads(trades_json())},
+                                  ensure_ascii=False).encode())
+
+    def _owner_write_allowed(self) -> bool:
+        """The three checks every panel WRITE shares. Sends its own refusal.
+
+        Kept in one place so a new write route cannot be born with two of the
+        three: the key is configured, the cookie is the owner's, and the body
+        is JSON. A route that skips any of them either lets a stranger in, lets
+        a friend in, or lets another site write to the book.
+        """
+        if not OWNER_KEY:
+            self._send(503, {"error": "لوحة التحكم مطفّية — ما في مفتاح مضبوط"})
+            return False
+        if not _owner_ok(self._owner_cookie()):
+            self._send(401, {"error": "login required"})
+            return False
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        if "application/json" not in ctype:
+            self._send(415, {"error": "لازم JSON"})
+            return False
+        return True
+
+    # ---- the ads ----
+    def _post_ad_add(self) -> None:
+        """Place an ad, with an optional photo, from the panel.
+
+        A photo upload is the one place the panel accepts BYTES rather than a
+        small JSON body, so it is bounded three ways: the owner cookie and the
+        JSON content type (same as every write), a hard body cap, and a magic
+        byte check in `desk.add_ad` -- a `.jpg` that is really a script is
+        refused before it can ever be served back to a browser.
+        """
+        if not self._owner_write_allowed():
+            return
+        body = self._json_body(cap=desk.ADS_MAX_IMG * 2 + 65536)
+        if body is None:
+            self._send(400, {"error": "طلب غير صالح — يمكن الصورة كبيرة."})
+            return
+        raw = None
+        img = body.get("image")
+        if isinstance(img, str) and img:
+            # A data URL from the file input: "data:image/jpeg;base64,....".
+            # The declared type is IGNORED -- `add_ad` sniffs the real bytes.
+            _, _, b64 = img.partition(",")
+            try:
+                raw = base64.b64decode(b64 or "", validate=True)
+            except (ValueError, TypeError):
+                self._send(400, {"error": "الصورة مش مقروءة."})
+                return
+            if not raw:
+                raw = None
+        try:
+            ok, msg = desk.add_ad(str(body.get("text") or ""),
+                                  str(body.get("url") or ""), raw)
+        except Exception as exc:  # noqa: BLE001 - a bad body must not 500
+            print(f"panel ad add failed: {exc}", flush=True)
+            self._send(400, {"error": "ما زبط الإعلان"})
+            return
+        self._send(200 if ok else 400,
+                   {"ok": ok, "message": msg, "error": msg,
+                    "ads": desk.load_ads()})
+
+    def _post_ad_update(self) -> None:
+        """Pause, resume or delete an ad."""
+        if not self._owner_write_allowed():
+            return
+        body = self._json_body()
+        if body is None:
+            self._send(400, {"error": "طلب غير صالح"})
+            return
+        ad_id = str(body.get("id") or "")
+        action = str(body.get("action") or "")
+        if action == "delete":
+            ok, msg = desk.delete_ad(ad_id)
+        elif action in ("on", "off"):
+            ok, msg = desk.set_ad_active(ad_id, action == "on")
+        else:
+            ok, msg = False, "إجراء غير معروف."
+        self._send(200 if ok else 400,
+                   {"ok": ok, "message": msg, "error": msg,
+                    "ads": desk.load_ads()})
+
+    def _post_amend(self) -> None:
+        """Move a stop or a target on an open trade.
+
+        Same three checks as recording one, and the same reason: it is a write
+        that decides how much money a position can lose. The rules live in
+        `desk.amend_trade`, which is the door the chat uses too.
+        """
+        if not self._owner_write_allowed():
+            return
+        body = self._json_body()
+        if body is None:
+            self._send(400, {"error": "طلب غير صالح"})
+            return
+        try:
+            ok, msg = desk.amend_trade(body)
+        except Exception as exc:  # noqa: BLE001
+            print(f"panel amend failed: {exc}", flush=True)
+            self._send(400, {"error": "ما زبط التعديل"})
+            return
+        if not ok:
+            self._send(400, {"error": msg, "ok": False})
+            return
+        self._send_raw(200, "application/json; charset=utf-8",
+                       json.dumps({"ok": True, "message": msg,
+                                   "book": json.loads(trades_json())},
+                                  ensure_ascii=False).encode())
+
+    def _post_close(self) -> None:
+        """Close an open trade at the live price.
+
+        `desk.close_trade` settles it AND announces it to everyone who follows
+        the trades, which is what makes a close from the page reach the phones
+        the same way the chat button does.
+        """
+        if not self._owner_write_allowed():
+            return
+        body = self._json_body()
+        if body is None:
+            self._send(400, {"error": "طلب غير صالح"})
+            return
+        try:
+            tid = int(str(body.get("id") or "").strip())
+        except (TypeError, ValueError):
+            self._send(400, {"error": "ما في رقم صفقة مفهوم."})
+            return
+        price = body.get("price")
+        try:
+            price = float(str(price)) if price not in (None, "") else None
+        except (TypeError, ValueError):
+            self._send(400, {"error": "السعر مش مفهوم."})
+            return
+        # The state is checked BEFORE the close, not inferred from its reply:
+        # `close_trade` answers with a readable sentence when it refuses, and a
+        # 200 carrying "already closed" would tell the page a tap succeeded
+        # when nothing moved.
+        row = next((t for t in desk.all_trades() if t["id"] == tid), None)
+        if row is None:
+            self._send(400, {"error": f"ما في صفقة رقم #{tid}.", "ok": False})
+            return
+        if row["status"] != "open":
+            self._send(400, {"error": f"الصفقة #{tid} مسكّرة أصلاً.",
+                             "ok": False})
+            return
+        try:
+            out = desk.close_trade(tid, price)
+        except Exception as exc:  # noqa: BLE001
+            print(f"panel close failed: {exc}", flush=True)
+            self._send(400, {"error": "ما زبط الإغلاق"})
+            return
+        # `close_trade` answers with a card when it closed and with a sentence
+        # when it refused (a dead feed is the case that matters: it will not
+        # settle at a guessed price). Re-read the row rather than parse the
+        # sentence -- the state is the fact, the wording is presentation.
+        after = next((t for t in desk.all_trades() if t["id"] == tid), None)
+        if after is None or after["status"] != "closed":
+            self._send(400, {"error": out, "ok": False})
+            return
+        self._send_raw(200, "application/json; charset=utf-8",
+                       json.dumps({"ok": True, "message": out,
                                    "book": json.loads(trades_json())},
                                   ensure_ascii=False).encode())
 
@@ -658,6 +822,18 @@ class Health(BaseHTTPRequestHandler):
         if path == "/panel/trade":
             self._post_trade()
             return
+        if path == "/panel/trade/amend":
+            self._post_amend()
+            return
+        if path == "/panel/trade/close":
+            self._post_close()
+            return
+        if path == "/panel/ad/add":
+            self._post_ad_add()
+            return
+        if path == "/panel/ad/update":
+            self._post_ad_update()
+            return
         if not OWNER_KEY:
             self._send(503, {"error": "لوحة التحكم مطفّية — ما في مفتاح مضبوط"})
             return
@@ -686,7 +862,9 @@ class Health(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 - http.server API
         path = self.path.split("?")[0].rstrip("/") or "/"
-        if path in ("/panel.json", "/panel-login", "/panel/trade"):
+        if path in ("/panel.json", "/panel-login", "/panel/trade",
+                    "/panel/trade/amend", "/panel/trade/close",
+                    "/panel/ad/add", "/panel/ad/update"):
             self._post_panel_or_login(path)
             return
         if path in ("/ask", "/reserve", "/subscribe"):
@@ -751,8 +929,29 @@ class Health(BaseHTTPRequestHandler):
         # gate password is shared with friends, so a panel behind it would hand
         # them the switches. These routes answer only to the owner cookie.
         if path in ("/panel", "/panel.json", "/panel.webmanifest",
-                    "/panel-login", "/panel/trades"):
+                    "/panel-login", "/panel/trades", "/panel/ads"):
             self._panel_route(path)
+            return
+        if path.startswith("/ad-image/"):
+            # The photo for one ad, by id. Two different cookies can legitimately
+            # ask for it: a reader on the app holds the GATE cookie, while the
+            # owner writing ads holds the OWNER cookie and must see his own
+            # photo in the panel. Accepting either is not a widening -- both are
+            # already past a password -- but accepting only the gate would leave
+            # the panel showing broken images, which is how this was found.
+            if not (_gate_ok(self._cookie()) or _owner_ok(self._owner_cookie())):
+                self._send(401, {"error": "login required"})
+                return
+            got = desk.ad_image(path[len("/ad-image/"):])
+            if not got:
+                self._send(404, {"error": "ما في صورة"})
+                return
+            raw, mime = got
+            # `nosniff` is the point: the bytes are served from the app's own
+            # origin, so a browser must be told to trust the declared type and
+            # never guess. Without it an upload could be run as markup.
+            self._send_raw(200, mime, raw,
+                           {"X-Content-Type-Options": "nosniff"})
             return
         if not self._allowed(path) and not _gate_ok(self._cookie()):
             self._deny()
@@ -814,6 +1013,14 @@ class Health(BaseHTTPRequestHandler):
             return
         if path == "/map.json":
             self._send_raw(200, "application/json; charset=utf-8", map_json())
+            return
+        if path == "/ads.json":
+            # Every signed-in reader sees the ads: they are shown on the app the
+            # audience uses, not on the owner's panel. The gate cookie is what
+            # keeps them off the open web, exactly like the market itself.
+            self._send_raw(200, "application/json; charset=utf-8",
+                           json.dumps({"ads": desk.ads_public()},
+                                      ensure_ascii=False).encode())
             return
         if path == "/app":
             # The tabbed app shell. It reads the SAME /map.json the map page

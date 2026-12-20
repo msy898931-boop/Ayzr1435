@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -978,17 +979,14 @@ class PanelTest(_Base):
         self.assertIn('id="install"', text)
 
 
-class PanelTradeTest(_Base):
-    """Recording a trade from the panel.
+class _PanelBook(_Base):
+    """The shared ground for every panel test that touches the book.
 
-    The property that matters is not "the form posts" -- it is that a trade
-    entered on the page is the SAME row the chat reads, and that a hand-typed
-    price which cannot be a real trade is refused rather than stored. A wrong
-    row here is a wrong number in the owner's equity, so every case below is
-    about money, not markup.
-
-    Each test points the journal at a temp file: a panel test that appends to
-    the real one hands the live desk a trade nobody opened.
+    Each test points the journal at a temp file and the quote at a fixed price:
+    a panel test that appends to the real journal hands the live desk a trade
+    nobody opened, and a drifting quote turns the drift guard into a function of
+    whatever gold did while the suite ran. Both are setUp work, not assertions,
+    so they live here rather than being copied into each class.
     """
 
     def setUp(self) -> None:
@@ -1038,6 +1036,32 @@ class PanelTradeTest(_Base):
     def cookie(self) -> str:
         _, raw = self.owner_login()
         return raw.split(";")[0]
+
+    def post_to(self, path: str, body, cookie: str | None = None,
+                ctype: str = "application/json") -> tuple[int, bytes]:
+        raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+        req = urllib.request.Request(
+            self.base + path, data=raw,
+            headers={"Content-Type": ctype}, method="POST")
+        if cookie:
+            req.add_header("Cookie", cookie)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+
+
+
+class PanelTradeTest(_PanelBook):
+    """Recording a trade from the panel.
+
+    The property that matters is not "the form posts" -- it is that a trade
+    entered on the page is the SAME row the chat reads, and that a hand-typed
+    price which cannot be a real trade is refused rather than stored. A wrong
+    row here is a wrong number in the owner's equity, so every case below is
+    about money, not markup.
+    """
 
     # ---- auth: a write that moves money is the last thing to leave open ----
 
@@ -1188,6 +1212,504 @@ class PanelTradeTest(_Base):
         code, _ = self.post_trade(b"not json", cookie=self.cookie())
         self.assertEqual(code, 400)
         self.assertEqual(self.bot.open_trades(), [])
+
+
+class PanelAmendCloseTest(_PanelBook):
+    """Amending and closing a live trade from the panel.
+
+    Both are writes that decide how much money a position can lose, so they
+    carry the same three locks as recording one. What is new here is the
+    ANNOUNCEMENT: a close or an amend from the page must reach the audience the
+    same way the chat button does -- that gap is exactly why a close from the
+    page used to be silent.
+
+    Inherits `PanelTradeTest` for its isolated journal, fixed quote and the
+    `post_trade`/`cookie` helpers; the trade cases below are not re-run because
+    each test method is inherited and would just repeat.
+    """
+
+    def open_one(self, direction="long", entry=4000.0, stop=3992.0,
+                 target=4020.0) -> int:
+        return self.bot.add_trade(direction, entry, stop, target, self.bot.LOT)
+
+    def fake_tg(self):
+        tg = unittest.mock.Mock()
+        tg.send.return_value = True
+        self.bot._DESK_TG = tg
+        self.addCleanup(lambda: setattr(self.bot, "_DESK_TG", None))
+        return tg
+
+    def allow_chats(self, *chats):
+        old = self.bot.load_allow
+        self.bot.load_allow = lambda: set(chats)
+        self.addCleanup(lambda: setattr(self.bot, "load_allow", old))
+
+    # ---- amend ----
+
+    def test_amending_the_stop_moves_it(self):
+        tid = self.open_one(entry=3990, stop=3982)
+        code, raw = self.post_to("/panel/trade/amend",
+                                 {"id": tid, "stop": 3996}, cookie=self.cookie())
+        self.assertEqual(code, 200)
+        row = next(t for t in self.bot.all_trades() if t["id"] == tid)
+        self.assertAlmostEqual(row["stop"], 3996.0)
+
+    def test_amending_the_target_moves_it(self):
+        tid = self.open_one()
+        code, _ = self.post_to("/panel/trade/amend",
+                               {"id": tid, "target": 4040}, cookie=self.cookie())
+        self.assertEqual(code, 200)
+        row = next(t for t in self.bot.all_trades() if t["id"] == tid)
+        self.assertAlmostEqual(row["target"], 4040.0)
+
+    def test_amend_refuses_a_stop_past_the_live_price(self):
+        """A stop on the wrong side of the MARKET is refused: the position is
+        out the moment the desk looks, which is `close`'s job, not a typo's."""
+        tid = self.open_one(direction="long", entry=4000, stop=3992)
+        code, raw = self.post_to("/panel/trade/amend",
+                                 {"id": tid, "stop": 4010}, cookie=self.cookie())
+        self.assertEqual(code, 400)
+        row = next(t for t in self.bot.all_trades() if t["id"] == tid)
+        self.assertAlmostEqual(row["stop"], 3992.0, msg="a refused amend wrote")
+
+    def test_amend_refuses_a_far_off_stop(self):
+        """The same fat-finger band as the entry: a stop one decade off must not
+        be stored, or the trade settles at a price that never existed."""
+        tid = self.open_one(entry=4000, stop=3992)
+        code, _ = self.post_to("/panel/trade/amend",
+                               {"id": tid, "stop": 399.2}, cookie=self.cookie())
+        self.assertEqual(code, 400)
+        row = next(t for t in self.bot.all_trades() if t["id"] == tid)
+        self.assertAlmostEqual(row["stop"], 3992.0)
+
+    def test_amend_refuses_a_closed_trade(self):
+        tid = self.open_one()
+        self.bot._settle(tid, "stop", 3992.0, -1.0)
+        code, _ = self.post_to("/panel/trade/amend",
+                               {"id": tid, "stop": 3990}, cookie=self.cookie())
+        self.assertEqual(code, 400)
+
+    def test_amend_refuses_an_unknown_trade(self):
+        code, _ = self.post_to("/panel/trade/amend",
+                               {"id": 999, "stop": 3990}, cookie=self.cookie())
+        self.assertEqual(code, 400)
+
+    def test_amend_with_nothing_to_change_is_refused(self):
+        tid = self.open_one()
+        code, _ = self.post_to("/panel/trade/amend",
+                               {"id": tid}, cookie=self.cookie())
+        self.assertEqual(code, 400)
+
+    def test_amend_without_the_owner_cookie_is_refused(self):
+        tid = self.open_one(entry=3990, stop=3982)
+        code, _ = self.post_to("/panel/trade/amend", {"id": tid, "stop": 3996})
+        self.assertEqual(code, 401)
+        row = next(t for t in self.bot.all_trades() if t["id"] == tid)
+        self.assertAlmostEqual(row["stop"], 3982.0)
+
+    def test_amend_from_a_form_is_refused(self):
+        tid = self.open_one(entry=3990, stop=3982)
+        code, _ = self.post_to("/panel/trade/amend", {"id": tid, "stop": 3996},
+                               cookie=self.cookie(),
+                               ctype="application/x-www-form-urlencoded")
+        self.assertEqual(code, 415)
+
+    # ---- close ----
+
+    def test_closing_settles_at_the_live_price(self):
+        tid = self.open_one(entry=4000, stop=3992, target=4020)
+        code, raw = self.post_to("/panel/trade/close", {"id": tid},
+                                 cookie=self.cookie())
+        self.assertEqual(code, 200)
+        row = next(t for t in self.bot.all_trades() if t["id"] == tid)
+        self.assertEqual(row["status"], "closed")
+        self.assertEqual(row["result"], "manual")
+        self.assertAlmostEqual(row["exit_price"], 4000.0)
+
+    def test_closing_without_the_owner_cookie_is_refused(self):
+        tid = self.open_one()
+        code, _ = self.post_to("/panel/trade/close", {"id": tid})
+        self.assertEqual(code, 401)
+        self.assertEqual(len(self.bot.open_trades()), 1,
+                         "an unauthenticated POST closed a live trade")
+
+    def test_closing_a_closed_trade_is_refused(self):
+        tid = self.open_one()
+        self.bot._settle(tid, "stop", 3992.0, -1.0)
+        code, _ = self.post_to("/panel/trade/close", {"id": tid},
+                               cookie=self.cookie())
+        self.assertEqual(code, 400)
+
+    def test_closing_an_unknown_trade_is_refused(self):
+        code, _ = self.post_to("/panel/trade/close", {"id": 999},
+                               cookie=self.cookie())
+        self.assertEqual(code, 400)
+
+    def test_a_dead_quote_does_not_block_a_close(self):
+        """A close at a guessed price is worse than a close the desk refuses:
+        if the feed is down the owner must be told, not charged a made-up
+        number."""
+        tid = self.open_one()
+        def boom(*a, **k):
+            raise RuntimeError("feed down")
+        self.bot.quote = boom
+        code, _ = self.post_to("/panel/trade/close", {"id": tid},
+                               cookie=self.cookie())
+        self.assertEqual(code, 400)
+        self.assertEqual(len(self.bot.open_trades()), 1)
+
+    def test_an_explicit_price_is_used(self):
+        tid = self.open_one(entry=4000, stop=3992)
+        code, _ = self.post_to("/panel/trade/close",
+                               {"id": tid, "price": 4010}, cookie=self.cookie())
+        self.assertEqual(code, 200)
+        row = next(t for t in self.bot.all_trades() if t["id"] == tid)
+        self.assertAlmostEqual(row["exit_price"], 4010.0)
+
+    # ---- the announcement: the reason this session exists ----
+
+    def test_a_close_from_the_page_reaches_the_audience(self):
+        tg = self.fake_tg()
+        self.allow_chats("100", "200")
+        tid = self.open_one()
+        code, _ = self.post_to("/panel/trade/close", {"id": tid},
+                               cookie=self.cookie())
+        self.assertEqual(code, 200)
+        self.assertTrue(tg.send.called, "a close from the page reached nobody")
+        told = " ".join(str(c.args[0]) for c in tg.send.call_args_list)
+        self.assertIn("100", told)
+        self.assertIn("200", told)
+
+    def test_an_amend_from_the_page_reaches_the_audience(self):
+        tg = self.fake_tg()
+        self.allow_chats("100")
+        tid = self.open_one(entry=3990, stop=3982)
+        self.post_to("/panel/trade/amend", {"id": tid, "stop": 3996},
+                     cookie=self.cookie())
+        self.assertTrue(tg.send.called, "an amend reached nobody")
+        said = " ".join(str(c.args[1]) for c in tg.send.call_args_list)
+        self.assertIn(f"#{tid}", said)
+
+    def test_a_close_with_no_telegram_client_still_settles(self):
+        """The map server serves the book without polling Telegram. A close must
+        still be recorded there -- a missing client is silence, not a failure."""
+        self.bot._DESK_TG = None
+        tid = self.open_one()
+        code, _ = self.post_to("/panel/trade/close", {"id": tid},
+                               cookie=self.cookie())
+        self.assertEqual(code, 200)
+        row = next(t for t in self.bot.all_trades() if t["id"] == tid)
+        self.assertEqual(row["status"], "closed")
+
+    def test_the_chat_button_does_not_double_announce(self):
+        """`close_trade` announces, so the chat that pressed the button must be
+        skipped -- otherwise he reads the same closure twice."""
+        tg = self.fake_tg()
+        self.allow_chats("100", "200")
+        tid = self.open_one()
+        self.bot.close_trade(tid, 4005.0, skip=("100",))
+        reached = [str(c.args[0]) for c in tg.send.call_args_list]
+        self.assertNotIn("100", reached, "the button's own chat got it twice")
+        self.assertIn("200", reached)
+
+
+class AdsTest(_PanelBook):
+    """The owner's ads: written by him, shown to everyone, safe to serve back.
+
+    Two properties carry the weight here. The first is ACCESS: an ad is the one
+    thing on the app that is written on one page and read on another, so a
+    missing lock is not a cosmetic bug -- it is a stranger putting words and a
+    photo on the owner's app. The second is WHAT COMES BACK OUT: whatever the
+    uploader calls the file, the bytes are served by the app's own origin, so a
+    non-image must be refused at the door rather than sniffed wrong later.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._old_ads = self.bot.ADS_PATH
+        self._old_dir = self.bot.ADS_IMG_DIR
+        self.bot.ADS_PATH = pathlib.Path(self._dbdir) / "ads.json"
+        self.bot.ADS_IMG_DIR = pathlib.Path(self._dbdir) / "ads"
+        self.bot._AD_IMG_CACHE.clear()
+
+    def tearDown(self) -> None:
+        self.bot.ADS_PATH = self._old_ads
+        self.bot.ADS_IMG_DIR = self._old_dir
+        self.bot._AD_IMG_CACHE.clear()
+        super().tearDown()
+
+    # a 1x1 PNG: a real image header, so the sniff has something to accept
+    PNG = (b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00"
+           b"\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc"
+           b"\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82")
+
+    def post_ad(self, body, cookie=None, ctype="application/json"):
+        return self.post_to("/panel/ad/add", body, cookie=cookie, ctype=ctype)
+
+    def test_placing_an_ad_shows_it_to_readers(self):
+        code, _ = self.post_ad({"text": "خصم 20% هالأسبوع"}, cookie=self.cookie())
+        self.assertEqual(code, 200)
+        shown = self.bot.ads_public()
+        self.assertEqual(len(shown), 1)
+        self.assertEqual(shown[0]["text"], "خصم 20% هالأسبوع")
+
+    def test_placing_an_ad_without_the_owner_cookie_is_refused(self):
+        code, _ = self.post_ad({"text": "إعلان مزوّر"})
+        self.assertEqual(code, 401)
+        self.assertEqual(self.bot.load_ads(), [],
+                         "an unauthenticated POST put an ad on the app")
+
+    def test_placing_an_ad_from_a_form_is_refused(self):
+        """A cross-site form can post `text/plain` or urlencoded, never JSON
+        without a preflight -- so requiring JSON is the CSRF defence here."""
+        code, _ = self.post_ad({"text": "من موقع تاني"}, cookie=self.cookie(),
+                               ctype="application/x-www-form-urlencoded")
+        self.assertEqual(code, 415)
+        self.assertEqual(self.bot.load_ads(), [])
+
+    def test_a_non_image_upload_is_refused(self):
+        """The file is called `.png`; the bytes are a script. Only the magic
+        bytes decide, because that is what the browser will look at."""
+        evil = base64.b64encode(b"<script>alert(1)</script>").decode()
+        code, raw = self.post_ad(
+            {"text": "إعلان", "image": "data:image/png;base64," + evil},
+            cookie=self.cookie())
+        self.assertEqual(code, 400)
+        self.assertEqual(self.bot.load_ads(), [])
+
+    def test_a_real_image_is_stored_and_served(self):
+        b64 = base64.b64encode(self.PNG).decode()
+        code, _ = self.post_ad(
+            {"text": "إعلان بصورة", "image": "data:image/png;base64," + b64},
+            cookie=self.cookie())
+        self.assertEqual(code, 200)
+        ads = self.bot.load_ads()
+        self.assertEqual(len(ads), 1)
+        got = self.bot.ad_image(ads[0]["id"])
+        self.assertIsNotNone(got)
+        self.assertEqual(got[1], "image/png")
+
+    def test_the_image_is_served_with_nosniff(self):
+        b64 = base64.b64encode(self.PNG).decode()
+        self.post_ad({"text": "بصورة", "image": "data:image/png;base64," + b64},
+                     cookie=self.cookie())
+        ad_id = self.bot.load_ads()[0]["id"]
+        req = urllib.request.Request(self.base + "/ad-image/" + ad_id)
+        req.add_header("Cookie", self.cookie())
+        with urllib.request.urlopen(req, timeout=10) as r:
+            self.assertEqual(r.status, 200)
+            self.assertEqual(r.headers.get("X-Content-Type-Options"), "nosniff")
+            self.assertEqual(r.headers.get("Content-Type"), "image/png")
+
+    def test_an_ad_image_needs_the_gate(self):
+        b64 = base64.b64encode(self.PNG).decode()
+        self.post_ad({"text": "بصورة", "image": "data:image/png;base64," + b64},
+                     cookie=self.cookie())
+        ad_id = self.bot.load_ads()[0]["id"]
+        try:
+            urllib.request.urlopen(self.base + "/ad-image/" + ad_id, timeout=10)
+            self.fail("an ad photo was served without a cookie")
+        except urllib.error.HTTPError as e:
+            self.assertIn(e.code, (401, 302))
+
+    def test_the_file_id_never_reaches_a_reader(self):
+        """`ads_public` is what /ads.json serves. A Telegram file_id there would
+        be a handle anyone could fetch without the gate."""
+        self.post_ad({"text": "إعلان"}, cookie=self.cookie())
+        ads = self.bot.load_ads()
+        ads[0]["file_id"] = "SECRET-FILE-ID"
+        self.bot.save_ads(ads)
+        for a in self.bot.ads_public():
+            self.assertNotIn("file_id", a)
+            self.assertNotIn("SECRET-FILE-ID", json.dumps(a))
+
+    def test_a_paused_ad_is_hidden_from_readers_but_kept(self):
+        self.post_ad({"text": "إعلان مؤقت"}, cookie=self.cookie())
+        ad_id = self.bot.load_ads()[0]["id"]
+        code, _ = self.post_to("/panel/ad/update",
+                               {"id": ad_id, "action": "off"},
+                               cookie=self.cookie())
+        self.assertEqual(code, 200)
+        self.assertEqual(self.bot.ads_public(), [],
+                         "a paused ad is still on the app")
+        self.assertEqual(len(self.bot.load_ads()), 1,
+                         "pausing deleted the ad instead of hiding it")
+
+    def test_a_paused_ad_can_come_back(self):
+        self.post_ad({"text": "إعلان"}, cookie=self.cookie())
+        ad_id = self.bot.load_ads()[0]["id"]
+        self.post_to("/panel/ad/update", {"id": ad_id, "action": "off"},
+                     cookie=self.cookie())
+        self.post_to("/panel/ad/update", {"id": ad_id, "action": "on"},
+                     cookie=self.cookie())
+        self.assertEqual(len(self.bot.ads_public()), 1)
+
+    def test_deleting_an_ad_removes_it_and_its_photo(self):
+        b64 = base64.b64encode(self.PNG).decode()
+        self.post_ad({"text": "بصورة", "image": "data:image/png;base64," + b64},
+                     cookie=self.cookie())
+        ad = self.bot.load_ads()[0]
+        photo = self.bot.ADS_IMG_DIR / ad["image"]
+        self.assertTrue(photo.exists())
+        code, _ = self.post_to("/panel/ad/update",
+                               {"id": ad["id"], "action": "delete"},
+                               cookie=self.cookie())
+        self.assertEqual(code, 200)
+        self.assertEqual(self.bot.load_ads(), [])
+        self.assertFalse(photo.exists(), "the photo outlived its ad")
+
+    def test_updating_without_the_owner_cookie_is_refused(self):
+        self.post_ad({"text": "إعلان"}, cookie=self.cookie())
+        ad_id = self.bot.load_ads()[0]["id"]
+        code, _ = self.post_to("/panel/ad/update",
+                               {"id": ad_id, "action": "delete"})
+        self.assertEqual(code, 401)
+        self.assertEqual(len(self.bot.load_ads()), 1)
+
+    def test_a_javascript_url_is_refused(self):
+        """The link is rendered into an `href`; `javascript:` there is a script
+        the owner did not write, running as him."""
+        code, _ = self.post_ad({"text": "إعلان", "url": "javascript:alert(1)"},
+                               cookie=self.cookie())
+        self.assertEqual(code, 400)
+        self.assertEqual(self.bot.load_ads(), [])
+
+    def test_the_owner_panel_sees_paused_ads(self):
+        self.post_ad({"text": "إعلان"}, cookie=self.cookie())
+        ad_id = self.bot.load_ads()[0]["id"]
+        self.post_to("/panel/ad/update", {"id": ad_id, "action": "off"},
+                     cookie=self.cookie())
+        req = urllib.request.Request(self.base + "/panel/ads",
+                                     headers={"Accept": "application/json"})
+        req.add_header("Cookie", self.cookie())
+        with urllib.request.urlopen(req, timeout=10) as r:
+            body = json.loads(r.read())
+        self.assertEqual(len(body["ads"]), 1)
+        self.assertFalse(body["ads"][0]["active"])
+
+    def test_an_empty_ad_is_refused(self):
+        code, _ = self.post_ad({"text": "  "}, cookie=self.cookie())
+        self.assertEqual(code, 400)
+
+    def test_the_cap_is_enforced(self):
+        for i in range(self.bot.ADS_MAX):
+            code, _ = self.post_ad({"text": f"إعلان {i}"}, cookie=self.cookie())
+            self.assertEqual(code, 200)
+        code, _ = self.post_ad({"text": "واحد زيادة"}, cookie=self.cookie())
+        self.assertEqual(code, 400)
+        self.assertEqual(len(self.bot.load_ads()), self.bot.ADS_MAX)
+
+    # ---- durability: Render has no disk, so the pinned copy is the disk ----
+
+    def test_the_ads_ride_the_pinned_backup(self):
+        self.post_ad({"text": "إعلان محفوظ"}, cookie=self.cookie())
+        blob = self.bot._dump_journal()
+        self.assertIn("ads", blob)
+        self.assertEqual(len(blob["ads"]), 1)
+        self.assertEqual(blob["ads"][0]["text"], "إعلان محفوظ")
+
+    def test_a_restart_restores_the_ads(self):
+        """The file is gone -- that IS a restart on the free plan. The blob must
+        put the ad back, or the owner's campaign vanishes with the container."""
+        self.post_ad({"text": "إعلان بيرجع"}, cookie=self.cookie())
+        blob = self.bot._dump_journal()
+        self.bot.ADS_PATH.unlink()
+
+        class FakeTg:
+            def call(self, method, payload, timeout=25):
+                return {"result": {"pinned_message": {
+                    "document": {"file_name": self_outer.bot.BACKUP_FILE,
+                                 "file_id": "f1"}}}}
+
+            def file_bytes(self, file_id):
+                return json.dumps(blob).encode()
+
+        self_outer = self
+        old_db = self.bot.DB_PATH
+        self.bot.DB_PATH = pathlib.Path(self._dbdir) / "restore.db"
+        self.bot._init_db()
+        try:
+            self.bot.restore_journal(FakeTg())
+        finally:
+            self.bot.DB_PATH = old_db
+        self.assertEqual([a["text"] for a in self.bot.load_ads()],
+                         ["إعلان بيرجع"])
+
+    def test_a_restore_does_not_overwrite_a_newer_local_list(self):
+        """A blob taken before he paused an ad must not switch it back on. The
+        guard is "only when the file is ABSENT", same as the seats."""
+        self.post_ad({"text": "إعلان جديد"}, cookie=self.cookie())
+        ad_id = self.bot.load_ads()[0]["id"]
+        self.post_to("/panel/ad/update", {"id": ad_id, "action": "off"},
+                     cookie=self.cookie())
+        old_blob = {"trades": [], "ads": [{"id": ad_id, "text": "إعلان جديد",
+                                           "active": True}]}
+        self_outer = self
+
+        class FakeTg:
+            def call(self, method, payload, timeout=25):
+                return {"result": {"pinned_message": {
+                    "document": {"file_name": self_outer.bot.BACKUP_FILE,
+                                 "file_id": "f1"}}}}
+
+            def file_bytes(self, file_id):
+                return json.dumps(old_blob).encode()
+
+        old_db = self.bot.DB_PATH
+        self.bot.DB_PATH = pathlib.Path(self._dbdir) / "restore2.db"
+        self.bot._init_db()
+        try:
+            self.bot.restore_journal(FakeTg())
+        finally:
+            self.bot.DB_PATH = old_db
+        self.assertFalse(self.bot.load_ads()[0]["active"],
+                         "a stale backup re-enabled a paused ad")
+
+    def test_an_edit_reaches_the_backup_stamp(self):
+        """`backup_loop` uploads only when its stamp changes. If the ads file is
+        not in that stamp, an ad he placed waits for the next trade to be
+        durable -- which on a quiet Sunday is never."""
+        stamp_before = self.bot._dump_journal()["ads"]
+        self.post_ad({"text": "إعلان جديد"}, cookie=self.cookie())
+        stamp_after = self.bot._dump_journal()["ads"]
+        self.assertNotEqual(stamp_before, stamp_after)
+
+
+class SecureStopTest(_PanelBook):
+    """`_secure_stop` may only ever move a stop FORWARD.
+
+    The comment always said so; the code did not, and the difference became
+    reachable the moment a stop could be amended by hand. A stop already raised
+    above the entry (profit locked) was dragged back to breakeven by the next
+    rung, giving the profit away silently.
+    """
+
+    def test_securing_does_not_lower_a_stop_above_breakeven(self):
+        # Entry 3990, live 4000: a stop at 3996 is profit locked and still under
+        # the market, which is the only place a trailing stop can sit.
+        tid = self.bot.add_trade("long", 3990, 3982, 4020, self.bot.LOT)
+        ok, msg = self.bot.amend_trade({"id": tid, "stop": 3996})
+        self.assertTrue(ok, msg)
+        self.bot._secure_stop(tid, 3990.0)                # the rung's breakeven
+        row = next(t for t in self.bot.all_trades() if t["id"] == tid)
+        self.assertAlmostEqual(row["stop"], 3996.0,
+                               msg="securing dragged a locked profit back")
+
+    def test_securing_moves_a_stop_below_breakeven_up_to_it(self):
+        tid = self.bot.add_trade("long", 4000, 3992, 4020, self.bot.LOT)
+        self.bot._secure_stop(tid, 4000.0)
+        row = next(t for t in self.bot.all_trades() if t["id"] == tid)
+        self.assertAlmostEqual(row["stop"], 4000.0)
+
+    def test_securing_a_short_works_the_same_way(self):
+        # Entry 4010, live 4000: a stop at 4004 is profit locked and above the
+        # market, the mirror of the long case.
+        tid = self.bot.add_trade("short", 4010, 4018, 3980, self.bot.LOT)
+        ok, msg = self.bot.amend_trade({"id": tid, "stop": 4004})
+        self.assertTrue(ok, msg)
+        self.bot._secure_stop(tid, 4010.0)
+        row = next(t for t in self.bot.all_trades() if t["id"] == tid)
+        self.assertAlmostEqual(row["stop"], 4004.0)
 
 
 if __name__ == "__main__":

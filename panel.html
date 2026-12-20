@@ -119,6 +119,43 @@
   .tres { font-size:12px; font-weight:600; }
   .tres.win { color:#37d67a; }
   .tres.loss { color:#ff6b6b; }
+  .tacts { display:flex; gap:8px; margin-top:11px; }
+  .tact { flex:1; padding:9px; font-size:12.5px; font-weight:600;
+          font-family:inherit; border-radius:9px; cursor:pointer;
+          border:1px solid var(--line); background:var(--card2);
+          color:var(--txt); }
+  .tact:disabled { opacity:.5; cursor:default; }
+  .tact.danger { border-color:#ff6b6b; color:#ff6b6b; }
+  .tamend { margin-top:10px; padding-top:11px; border-top:1px solid var(--line); }
+  .tamend label { display:block; font-size:11.5px; color:var(--mut);
+                  margin-bottom:9px; }
+  .tamend input { display:block; width:100%; margin-top:5px; padding:9px 10px;
+                  font-size:13.5px; font-family:inherit; border-radius:9px;
+                  border:1px solid var(--line); background:var(--card2);
+                  color:var(--txt); box-sizing:border-box; }
+  .tamend .row { display:flex; gap:8px; }
+  .terr { font-size:11.5px; color:#ff6b6b; margin-top:8px; display:none; }
+  .terr.on { display:block; }
+  .adhint { font-size:11.5px; color:var(--mut); margin:-4px 0 11px; }
+  .form textarea { display:block; width:100%; margin-top:5px; padding:10px 11px;
+                   font-size:14px; font-family:inherit; border-radius:9px;
+                   border:1px solid var(--line); background:var(--card2);
+                   color:var(--txt); box-sizing:border-box; resize:vertical; }
+  .adcard { background:var(--card); border:1px solid var(--line);
+            border-radius:13px; overflow:hidden; }
+  .adcard.off { opacity:.5; }
+  .adcard img { display:block; width:100%; max-height:150px; object-fit:cover; }
+  .adcard .body { padding:11px 13px; }
+  .adcard .txt { font-size:12.5px; line-height:1.5; white-space:pre-wrap;
+                 word-break:break-word; }
+  .adcard .meta2 { font-size:11px; color:var(--mut); margin-top:6px;
+                   word-break:break-all; }
+  .adcard .acts { display:flex; gap:7px; margin-top:9px; }
+  .adcard .acts button { flex:1; padding:7px; font-size:11.5px; font-weight:600;
+                         font-family:inherit; border-radius:8px; cursor:pointer;
+                         border:1px solid var(--line); background:var(--card2);
+                         color:var(--txt); }
+  .adcard .acts .del { border-color:#ff6b6b; color:#ff6b6b; }
   .empty { text-align:center; color:var(--mut); font-size:12.5px; padding:20px 0; }
   .add { width:100%; margin-top:11px; padding:12px; font-size:13px; font-weight:600;
          border-radius:11px; border:1px dashed var(--line); background:transparent;
@@ -207,6 +244,29 @@
 <button class="install" id="install" type="button" hidden>
   ⬇️ نزّل اللوحة كتطبيق عالموبايل
 </button>
+
+<h2>الإعلانات</h2>
+<p class="adhint">تظهر للناس بالتطبيق، تحت «أفضل صفقة». الصورة اختيارية.</p>
+<div id="adList" class="tlist"></div>
+
+<button class="add" id="adToggle" type="button">➕ ضيف إعلان</button>
+<form class="form" id="adForm" hidden>
+  <label>نص الإعلان
+    <textarea id="adText" rows="3" maxlength="280"
+      placeholder="مثلاً: خصم 20% على دورة التحليل الفني — هالأسبوع بس"></textarea>
+  </label>
+  <label>الرابط <span class="opt">(اختياري)</span>
+    <input id="adUrl" type="url" inputmode="url" placeholder="https://…">
+  </label>
+  <label>الصورة <span class="opt">(اختياري — JPG أو PNG، حتى 4 ميغا)</span>
+    <input id="adImage" type="file" accept="image/png,image/jpeg,image/webp,image/gif">
+  </label>
+  <div class="err" id="adErr"></div>
+  <div class="formbtns">
+    <button type="submit" class="save" id="adSave">انشر الإعلان</button>
+    <button type="button" class="cancel" id="adCancel">إلغاء</button>
+  </div>
+</form>
 
 <h2>الحدود</h2>
 <div class="meta">
@@ -375,7 +435,12 @@ function tradeCard(t) {
     '<div class="tmeta"><span>' +
     (rNow == null ? 'السعر ما وصل' : 'الآن ' + (rNow >= 0 ? '+' : '') + num(rNow) + 'R') +
     '</span><span>' + (t.planned_r == null ? '' : 'الهدف ' + num(t.planned_r) + 'R') +
-    '</span></div>';
+    '</span></div>' +
+    '<div class="tacts">' +
+    '<button type="button" class="tact" data-amend="' + t.id + '">✏️ عدّل</button>' +
+    '<button type="button" class="tact danger" data-close="' + t.id + '">🔒 سكّر</button>' +
+    '</div>' +
+    '<div class="tamend" id="amend' + t.id + '" hidden></div>';
   return el;
 }
 
@@ -393,6 +458,124 @@ function paintBook() {
   }
   rows.forEach((t) => box.appendChild(tradeCard(t)));
 }
+
+/* ---------- amend and close ----------
+ * The cards are rebuilt on every refresh, so the handlers are delegated from
+ * the LIST rather than attached to each button: a card painted after the
+ * listeners were bound would otherwise have dead buttons, and that failure is
+ * invisible until the owner taps one.
+ *
+ * Closing asks first. It settles a position at the live price and can never be
+ * undone, so a single stray tap on a phone must not end a trade.
+ */
+function tradeOf(id) {
+  return (BOOK.open || []).concat(BOOK.closed || [])
+    .find((t) => String(t.id) === String(id));
+}
+
+function amendForm(t) {
+  return '<label>الوقف الجديد<input type="number" step="0.01" ' +
+    'inputmode="decimal" id="aStop' + t.id + '" value="' + t.stop + '"></label>' +
+    '<label>الهدف الجديد <span class="opt">(اتركه فاضي لإلغائه)</span>' +
+    '<input type="number" step="0.01" inputmode="decimal" id="aTgt' + t.id +
+    '" value="' + (t.target == null ? '' : t.target) + '"></label>' +
+    '<div class="row">' +
+    '<button type="button" class="tact" data-save="' + t.id + '">حفظ</button>' +
+    '<button type="button" class="tact" data-cancel="' + t.id + '">إلغاء</button>' +
+    '</div><div class="terr" id="aErr' + t.id + '"></div>';
+}
+
+$('tradeList').addEventListener('click', async (ev) => {
+  const b = ev.target.closest('button');
+  if (!b) return;
+  const amendId = b.dataset.amend;
+  const closeId = b.dataset.close;
+  const saveId = b.dataset.save;
+  const cancelId = b.dataset.cancel;
+
+  if (amendId) {
+    const box = $('amend' + amendId);
+    const t = tradeOf(amendId);
+    if (!box || !t) return;
+    if (box.hidden) { box.innerHTML = amendForm(t); box.hidden = false; }
+    else { box.hidden = true; box.innerHTML = ''; }
+    return;
+  }
+
+  if (cancelId) {
+    const box = $('amend' + cancelId);
+    if (box) { box.hidden = true; box.innerHTML = ''; }
+    return;
+  }
+
+  if (saveId) {
+    const t = tradeOf(saveId);
+    if (!t) return;
+    const stop = $('aStop' + saveId).value;
+    const tgt = $('aTgt' + saveId).value;
+    const err = $('aErr' + saveId);
+    if (!stop && !tgt) {
+      err.textContent = 'دخّل وقف أو هدف';
+      err.classList.add('on');
+      return;
+    }
+    b.disabled = true;
+    try {
+      const r = await fetch('/panel/trade/amend', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: saveId, stop: stop || null,
+                               target: tgt || null })
+      });
+      if (r.status === 401) { location.replace('/panel-login'); return; }
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        err.textContent = data.error || 'ما زبط التعديل';
+        err.classList.add('on');
+        return;
+      }
+      BOOK = data.book || BOOK;
+      paintEquity(); paintBook();
+      showErr(data.message || '✅ انعدّلت');
+    } catch (_) {
+      err.textContent = 'ما في اتصال — جرّب كمان مرة';
+      err.classList.add('on');
+    } finally { b.disabled = false; }
+    return;
+  }
+
+  if (closeId) {
+    const t = tradeOf(closeId);
+    if (!t) return;
+    const live = BOOK.live;
+    const at = live > 0 ? ' على ' + px(live) : '';
+    if (!confirm('تسكّر الصفقة #' + t.id + at + '؟\nما في رجعة بعد الإغلاق.')) {
+      return;
+    }
+    b.disabled = true;
+    try {
+      const r = await fetch('/panel/trade/close', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: closeId })
+      });
+      if (r.status === 401) { location.replace('/panel-login'); return; }
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        showErr(data.error || 'ما زبط الإغلاق');
+        return;
+      }
+      BOOK = data.book || BOOK;
+      paintEquity();
+      TAB = 'closed';
+      $('tabClosed').classList.add('on'); $('tabOpen').classList.remove('on');
+      paintBook();
+      showErr('🔒 انسكّرت الصفقة — وانبعت الخبر للمشتركين');
+    } catch (_) {
+      showErr('ما في اتصال — جرّب كمان مرة');
+    } finally { b.disabled = false; }
+  }
+});
 
 function paintEquity() {
   const eq = BOOK.equity;
@@ -535,6 +718,158 @@ $('tradeForm').addEventListener('submit', async (ev) => {
   } finally { btn.disabled = false; }
 });
 
+/* ---------- the ads ----------
+ * Written here, shown on the app. The photo goes up as a data URL because the
+ * panel talks JSON everywhere else -- a multipart upload would be a second
+ * protocol on a page whose whole safety rests on "only JSON can be posted
+ * cross-site". The server re-checks the bytes anyway; this side only keeps the
+ * owner from waiting on a file that is obviously too big.
+ */
+let ADS = [];
+const AD_MAX_IMG = 4 * 1024 * 1024;
+
+function esc(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function adCard(a) {
+  const el = document.createElement('div');
+  el.className = 'adcard' + (a.active ? '' : ' off');
+  el.innerHTML =
+    ((a.image || a.file_id)
+      ? '<img src="/ad-image/' + encodeURIComponent(a.id) + '" alt="">' : '') +
+    '<div class="body">' +
+    '<div class="txt">' + esc(a.text) + '</div>' +
+    (a.url ? '<div class="meta2">' + esc(a.url) + '</div>' : '') +
+    '<div class="acts">' +
+    '<button type="button" data-adact="' + (a.active ? 'off' : 'on') +
+    '" data-adid="' + esc(a.id) + '">' + (a.active ? '⏸️ خبّيه' : '▶️ أظهره') +
+    '</button>' +
+    '<button type="button" class="del" data-adact="delete" data-adid="' +
+    esc(a.id) + '">🗑️ احذفه</button>' +
+    '</div></div>';
+  return el;
+}
+
+function paintAds() {
+  const box = $('adList');
+  box.innerHTML = '';
+  if (!ADS.length) {
+    const e = document.createElement('div');
+    e.className = 'empty';
+    e.textContent = 'ما في إعلانات — ضيف أول واحد';
+    box.appendChild(e);
+    return;
+  }
+  ADS.forEach((a) => box.appendChild(adCard(a)));
+}
+
+$('adList').addEventListener('click', async (ev) => {
+  const b = ev.target.closest('button');
+  if (!b || !b.dataset.adact) return;
+  const action = b.dataset.adact;
+  if (action === 'delete' &&
+      !confirm('تحذف هالإعلان نهائياً؟')) return;
+  b.disabled = true;
+  try {
+    const r = await fetch('/panel/ad/update', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: b.dataset.adid, action: action })
+    });
+    if (r.status === 401) { location.replace('/panel-login'); return; }
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) { showErr(data.error || 'ما زبط'); return; }
+    ADS = data.ads || ADS;
+    paintAds();
+    showErr(data.message || '✅');
+  } catch (_) {
+    showErr('ما في اتصال — جرّب كمان مرة');
+  } finally { b.disabled = false; }
+});
+
+$('adToggle').addEventListener('click', () => {
+  const f = $('adForm');
+  f.hidden = !f.hidden;
+  $('adToggle').hidden = !f.hidden;
+  if (!f.hidden) $('adText').focus();
+});
+
+$('adCancel').addEventListener('click', () => {
+  $('adForm').hidden = true;
+  $('adToggle').hidden = false;
+  $('adForm').reset();
+  $('adErr').classList.remove('on');
+});
+
+/* A FileReader, not fetch-upload: the image must arrive as a string inside the
+ * JSON body so the request stays a "simple" content type the CSRF rule covers. */
+function readImage(file) {
+  return new Promise((resolve, reject) => {
+    if (!file) { resolve(null); return; }
+    if (file.size > AD_MAX_IMG) {
+      reject(new Error('الصورة أكبر من 4 ميغا — صغّرها وجرّب.'));
+      return;
+    }
+    const fr = new FileReader();
+    fr.onload = () => resolve(fr.result);
+    fr.onerror = () => reject(new Error('ما قدرت أقرأ الصورة.'));
+    fr.readAsDataURL(file);
+  });
+}
+
+$('adForm').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const btn = $('adSave');
+  const err = $('adErr');
+  err.classList.remove('on');
+  const text = $('adText').value.trim();
+  if (text.length < 3) {
+    err.textContent = 'اكتب نص الإعلان أول.';
+    err.classList.add('on');
+    return;
+  }
+  btn.disabled = true;
+  try {
+    const img = await readImage($('adImage').files[0]);
+    const r = await fetch('/panel/ad/add', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: text, url: $('adUrl').value.trim() || '',
+                             image: img })
+    });
+    if (r.status === 401) { location.replace('/panel-login'); return; }
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      err.textContent = data.error || 'ما زبط الإعلان';
+      err.classList.add('on');
+      return;
+    }
+    ADS = data.ads || ADS;
+    paintAds();
+    $('adForm').reset();
+    $('adForm').hidden = true;
+    $('adToggle').hidden = false;
+    showErr(data.message || '✅ انحط الإعلان');
+  } catch (e) {
+    err.textContent = e.message || 'ما في اتصال — جرّب كمان مرة';
+    err.classList.add('on');
+  } finally { btn.disabled = false; }
+});
+
+async function loadAds() {
+  try {
+    const r = await fetch('/panel/ads', {cache: 'no-store',
+                                         headers: {Accept: 'application/json'}});
+    if (!r.ok) return;
+    const d = await r.json();
+    ADS = (d && d.ads) || [];
+    paintAds();
+  } catch (_) { /* the section stays empty rather than breaking the page */ }
+}
+
 /* ---------- install to the home screen ----------
  * The button must NEVER stay hidden just because the browser did not offer a
  * prompt: that is the difference between "no install button" and a home-screen
@@ -576,6 +911,7 @@ if ('serviceWorker' in navigator) {
 
 load();
 setInterval(load, 20000);
+loadAds();
 
 /* iOS never fires the prompt, and a browser that withholds it must not hide
  * the button: after a moment, show the guidance instead of a dead end. */

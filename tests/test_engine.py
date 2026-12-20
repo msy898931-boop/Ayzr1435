@@ -752,7 +752,7 @@ class EntryPointTest(unittest.TestCase):
         import threading
         started = []
         saved = (bot.desk_loop, bot.backup_loop, bot.ayzr_plan_loop,
-                 bot.AYZR_PLAN_PUSH)
+                 bot.AYZR_PLAN_PUSH, bot._DESK_TG)
         bot.desk_loop = lambda *a, **k: started.append("desk")
         bot.backup_loop = lambda *a, **k: started.append("backup")
         bot.ayzr_plan_loop = lambda *a, **k: started.append("ayzr_plan")
@@ -762,7 +762,7 @@ class EntryPointTest(unittest.TestCase):
             names = sorted(t.name for t in threads)
         finally:
             (bot.desk_loop, bot.backup_loop, bot.ayzr_plan_loop,
-             bot.AYZR_PLAN_PUSH) = saved
+             bot.AYZR_PLAN_PUSH, bot._DESK_TG) = saved
         # The recurring plan/strategy push is OFF by default (the owner asked
         # for it to stop), so the desk starts without it.
         self.assertEqual(sorted(started), ["backup", "desk"])
@@ -776,7 +776,7 @@ class EntryPointTest(unittest.TestCase):
         import threading
         started = []
         saved = (bot.desk_loop, bot.backup_loop, bot.ayzr_plan_loop,
-                 bot.AYZR_PLAN_PUSH)
+                 bot.AYZR_PLAN_PUSH, bot._DESK_TG)
         bot.desk_loop = lambda *a, **k: started.append("desk")
         bot.backup_loop = lambda *a, **k: started.append("backup")
         bot.ayzr_plan_loop = lambda *a, **k: started.append("ayzr_plan")
@@ -785,7 +785,7 @@ class EntryPointTest(unittest.TestCase):
             bot.start_desk("FAKE", threading.Event())
         finally:
             (bot.desk_loop, bot.backup_loop, bot.ayzr_plan_loop,
-             bot.AYZR_PLAN_PUSH) = saved
+             bot.AYZR_PLAN_PUSH, bot._DESK_TG) = saved
         self.assertEqual(sorted(started), ["ayzr_plan", "backup", "desk"])
 
 
