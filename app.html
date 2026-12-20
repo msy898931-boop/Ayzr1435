@@ -77,6 +77,30 @@
     display:flex; align-items:center; gap:8px;
   }
   .box > h2 .ico { font-size:16px; }
+  /* the owner's own book, inside the app he already opens */
+  .mineEq { text-align:center; padding:11px 0 13px; }
+  .mineEq .eqL { color:var(--mut); font-size:11px; }
+  .mineEq .eqV { font-size:22px; font-weight:700; letter-spacing:-0.4px; }
+  .mineEq .eqS { color:var(--mut); font-size:11px; margin-top:2px; }
+  .mineTabs { display:flex; gap:7px; margin-bottom:11px; }
+  .mt { flex:1; padding:8px; font-size:12px; font-weight:600; font-family:inherit;
+        border-radius:9px; border:1px solid var(--line); background:transparent;
+        color:var(--mut); cursor:pointer; }
+  .mt.on { background:rgba(127,127,127,.14); color:var(--txt); }
+  .mcard { border:1px solid var(--line); border-radius:11px; padding:10px 12px;
+           margin-bottom:8px; }
+  .mcard.win { border-right:3px solid #37d67a; }
+  .mcard.loss { border-right:3px solid #ff6b6b; }
+  .mrow { display:flex; justify-content:space-between; align-items:center;
+          font-size:12.5px; margin-bottom:6px; }
+  .mrow .id { color:var(--mut); font-size:11px; }
+  .mnums { display:flex; gap:11px; font-size:11.5px; color:var(--mut);
+           flex-wrap:wrap; }
+  .mnums b { color:var(--txt); font-weight:600; }
+  .mbar { height:4px; border-radius:2px; background:rgba(127,127,127,.2);
+          margin-top:8px; overflow:hidden; }
+  .mfill { height:100%; background:#37d67a; }
+  .mfill.neg { background:#ff6b6b; }
 
   /* ---- signal strength ---- */
   .str { display:flex; align-items:center; gap:12px; margin:4px 0 10px; }
@@ -349,14 +373,33 @@
     <div class="mapwrap"><iframe id="mapframe" data-src="/map" title="خريطة AYZR"></iframe></div>
   </section>
 
+  <!-- ============ 6. صفقاتي (للمالك وحده) ============ -->
+  <section class="tab" id="t-mine">
+    <div class="box">
+      <h2><span class="ico">📊</span> صفقاتي</h2>
+      <div class="sub" style="margin-bottom:10px">الدفتر الحي — نفس الصفقات اللي بالبوت. بتنسكّر لحالها عند الهدف أو الوقف.</div>
+      <div class="mineEq">
+        <div class="eqL">رأس المال</div>
+        <div class="eqV" id="mEq">—</div>
+        <div class="eqS" id="mEqS"></div>
+      </div>
+      <div class="mineTabs">
+        <button class="mt on" id="mOpen" type="button">مفتوحة</button>
+        <button class="mt" id="mClosed" type="button">مغلقة</button>
+      </div>
+      <div id="mList"></div>
+    </div>
+  </section>
+
 </main>
 
-<nav class="tabs">
+  <nav class="tabs">
   <button class="on" data-t="home" onclick="go('home')"><span class="i">🏠</span>الرئيسية</button>
   <button data-t="sig" onclick="go('sig')"><span class="i">📡</span>الإشارات</button>
   <button data-t="adv" onclick="go('adv')"><span class="i">🧠</span>المستشار</button>
   <button data-t="invest" onclick="go('invest')"><span class="i">💼</span>الاستثمار</button>
   <button data-t="map" onclick="go('map')"><span class="i">🗺️</span>الخريطة</button>
+  <button data-t="mine" id="navMine" onclick="go('mine')" hidden><span class="i">📊</span>صفقاتي</button>
 </nav>
 
 <script>
@@ -640,6 +683,102 @@ async function tickPrice(){
   } catch(e) { /* keep the last price; never show a fake one */ }
 }
 
+/* ---------- the owner's book, inside the app ----------
+ * /app is behind the SHARED gate, so a friend reaching this shell must never
+ * see the owner's trades. The tab therefore stays hidden until /panel/trades
+ * answers 200 -- and that endpoint only accepts the OWNER cookie. A 401 hides
+ * the tab and nothing is drawn: the absence of a visible tab is the check, so
+ * there is no "logged in as friend" branch to get wrong.
+ */
+let MINE = {open:[], closed:[]};
+let MTAB = "open";
+const mPx = v => v==null ? "—" : Number(v).toLocaleString("en-US",
+  {minimumFractionDigits:2, maximumFractionDigits:2});
+const mMoney = v => v==null ? "—"
+  : (v>=0?"+":"−") + Math.abs(v).toFixed(2) + "$";
+
+function mineCard(t){
+  const el = document.createElement("div");
+  el.className = "mcard";
+  const dir = t.direction === "long" ? "شراء 🟢" : "بيع 🔴";
+  if (t.status !== "open"){
+    const won = (t.r ?? 0) > 0;
+    el.classList.add(won ? "win" : "loss");
+    const why = {target:"✅ الهدف", stop:"❌ الوقف", manual:"🔒 يدوي"}[t.result]
+                || ("⚪ " + (t.result || "مغلقة"));
+    el.innerHTML =
+      '<div class="mrow"><span class="id">#' + t.id + '</span>' +
+      '<span>' + why + ' · ' + (t.r==null?"—":(t.r>=0?"+":"")+t.r.toFixed(2)+"R") +
+      '</span></div>' +
+      '<div class="mnums"><span>دخل <b>' + mPx(t.entry) + '</b></span>' +
+      '<span>خرج <b>' + mPx(t.exit_price) + '</b></span>' +
+      '<span>' + dir + '</span><span>' + mMoney(t.money) + '</span></div>';
+    return el;
+  }
+  const p = t.progress;
+  el.innerHTML =
+    '<div class="mrow"><span class="id">#' + t.id + ' · مفتوحة</span>' +
+    '<span>' + dir + '</span></div>' +
+    '<div class="mnums"><span>دخل <b>' + mPx(t.entry) + '</b></span>' +
+    '<span>وقف <b>' + mPx(t.stop) + '</b></span>' +
+    '<span>هدف <b>' + mPx(t.target) + '</b></span></div>' +
+    (p == null ? "" : '<div class="mbar"><div class="mfill' +
+      (t.r_now != null && t.r_now < 0 ? " neg" : "") +
+      '" style="width:' + Math.round(p*100) + '%"></div></div>') +
+    '<div class="mnums" style="margin-top:6px"><span>' +
+    (t.r_now == null ? "السعر ما وصل"
+      : "الآن " + (t.r_now>=0?"+":"") + t.r_now.toFixed(2) + "R") +
+    '</span><span>' + (t.planned_r==null ? ""
+      : "الهدف " + t.planned_r.toFixed(2) + "R") + '</span></div>';
+  return el;
+}
+
+function paintMine(){
+  const rows = MTAB === "open" ? MINE.open : MINE.closed;
+  const box = document.getElementById("mList");
+  box.innerHTML = "";
+  if (!rows || !rows.length){
+    box.innerHTML = '<div class="empty">' +
+      (MTAB === "open" ? "ما في صفقة مفتوحة هلّق" : "ما في صفقات مغلقة بعد") +
+      '</div>';
+    return;
+  }
+  rows.forEach(t => box.appendChild(mineCard(t)));
+  const eq = MINE.equity, st = MINE.start_capital;
+  document.getElementById("mEq").textContent = eq==null ? "—"
+    : mPx(eq) + "$";
+  if (eq != null && st){
+    const d = eq - st;
+    document.getElementById("mEqS").textContent =
+      (d>=0?"+":"−") + Math.abs(d).toFixed(2) + "$ من " + mPx(st) + "$";
+  }
+}
+
+async function loadMine(){
+  try {
+    const r = await fetch("/panel/trades", {cache:"no-store",
+                                            headers:{Accept:"application/json"}});
+    if (r.status === 401) return;      // a friend: no tab, no request loop
+    if (!r.ok) return;
+    MINE = await r.json();
+    document.getElementById("navMine").hidden = false;
+    paintMine();
+  } catch(e) { /* no tab is the correct answer when the read fails */ }
+}
+
+document.getElementById("mOpen").addEventListener("click", () => {
+  MTAB = "open";
+  document.getElementById("mOpen").classList.add("on");
+  document.getElementById("mClosed").classList.remove("on");
+  paintMine();
+});
+document.getElementById("mClosed").addEventListener("click", () => {
+  MTAB = "closed";
+  document.getElementById("mClosed").classList.add("on");
+  document.getElementById("mOpen").classList.remove("on");
+  paintMine();
+});
+
 /* ---------- boot ---------- */
 async function load(){
   try {
@@ -660,6 +799,8 @@ load();
 tickPrice();
 setInterval(tickPrice, 5000);
 setInterval(load, 300000);   // the analysis refreshes every 5 minutes
+loadMine();
+setInterval(loadMine, 30000);  // the book moves when a trade settles, not on the tape's beat
 loadSeats();
 document.getElementById("vbtn").addEventListener("click", verify);
 

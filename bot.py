@@ -6733,6 +6733,125 @@ def _risk(t) -> float:
     return abs(t["entry"] - t["stop"])
 
 
+TRADE_LOG_LIMIT = 25
+# How far a hand-typed entry may sit from the live price before it is refused.
+# Wide enough for a trade logged hours after the fact, narrow enough that one
+# slipped digit on gold (a few dollars) still passes while a wrong decade does
+# not. See open_trade().
+MAX_ENTRY_DRIFT = 0.03
+
+
+def trade_log(limit: int = TRADE_LOG_LIMIT) -> dict:
+    """The book as DATA, for any surface that is not a Telegram card.
+
+    Open trades first, then the most recent closed ones -- the two things the
+    owner opens the panel to see. Every number here is derived from the same
+    helpers the cards use (`_planned_r`, `_money`, `_line`), so a row on the
+    page and the same row in the chat cannot quote different figures.
+
+    `progress` is where the live price sits between the stop and the target,
+    clamped to 0..1: 0 is the stop, 1 is the target. It is None when there is no
+    target or no live price, because a progress bar with a guessed price is a
+    lie the owner would trade on.
+    """
+    live = None
+    try:
+        live = float(quote().get("mid") or 0) or None
+    except Exception:  # noqa: BLE001 - a missing price must not blank the book
+        live = None
+    rows = []
+    for t in all_trades():
+        if t["status"] != "closed" and t["status"] != "open":
+            continue
+        d = 1 if t["direction"] == "long" else -1
+        risk = _risk(t)
+        tgt = t["target"]
+        prog = None
+        r_now = None
+        if t["status"] == "open" and live and tgt is not None and risk:
+            span = abs(float(tgt) - float(t["entry"]))
+            if span > 0:
+                prog = max(0.0, min(1.0, ((live - t["entry"]) * d) / span))
+                r_now = (live - t["entry"]) * d / risk
+        rows.append({
+            "id": t["id"], "direction": t["direction"],
+            "entry": t["entry"], "stop": t["stop"], "target": tgt,
+            "status": t["status"], "result": t["result"],
+            "exit_price": t["exit_price"], "r": t["r_multiple"],
+            "money": _money(t), "opened_at": t["opened_at"],
+            "closed_at": t["closed_at"], "note": t["note"],
+            "planned_r": _planned_r(t), "progress": prog, "r_now": r_now,
+            "line": _line(t)})
+    opened = [x for x in rows if x["status"] == "open"]
+    closed = [x for x in rows if x["status"] == "closed"]
+    closed.reverse()                       # newest first, the useful order
+    keep = max(int(limit) - len(opened), 0)
+    return {"open": opened, "closed": closed[:keep],
+            "equity": equity_now(), "start_capital": START_CAPITAL,
+            "live": live,
+            "stats": stats("all")}
+
+
+def open_trade(data: dict) -> tuple[bool, str]:
+    """Record a trade from a surface that is not the chat, or say why not.
+
+    Refuses what the chat refuses, for the same reason: the desk measures every
+    result in R, and R needs a stop. A direction that is neither long nor short,
+    or a stop on the wrong side of the entry, would record a trade whose R is
+    negative from birth -- so it is rejected here, loudly, rather than stored
+    and graded later into a number the owner would read as a real loss.
+    """
+    try:
+        direction = str(data.get("direction") or "").strip().lower()
+        if direction not in ("long", "short"):
+            return False, "الاتجاه لازم شراء أو بيع."
+        raw_entry = data.get("entry")
+        raw_stop = data.get("stop")
+        if raw_entry in (None, "") or raw_stop in (None, ""):
+            return False, "الأرقام مش مفهومة — دخّل سعر الدخول والوقف."
+        entry = float(str(raw_entry))
+        stop = float(str(raw_stop))
+        target = data.get("target")
+        target = float(str(target)) if target not in (None, "") else None
+    except (TypeError, ValueError):
+        return False, "الأرقام مش مفهومة — دخّل سعر الدخول والوقف."
+    if entry <= 0 or stop <= 0:
+        return False, "الأسعار لازم تكون أكبر من صفر."
+    if target is not None and target <= 0:
+        return False, "الهدف لازم يكون أكبر من صفر."
+    if direction == "long" and stop >= entry:
+        return False, "بالشراء لازم الوقف يكون تحت الدخول."
+    if direction == "short" and stop <= entry:
+        return False, "بالبيع لازم الوقف يكون فوق الدخول."
+    if target is not None:
+        if direction == "long" and target <= entry:
+            return False, "بالشراء لازم الهدف يكون فوق الدخول."
+        if direction == "short" and target >= entry:
+            return False, "بالبيع لازم الهدف يكون تحت الدخول."
+    # A fat-fingered price is the likeliest way a hand-typed trade goes wrong,
+    # and it is silent: an entry 11% off the market still saves fine and then
+    # grades to an absurd R the owner would read as a real result. The band is
+    # wide enough for a trade he is logging hours late, narrow enough to catch
+    # a slipped digit. A missing quote must NOT block the write -- the feed is
+    # the thing most likely to be down when he wants to record a trade.
+    try:
+        live = float(quote().get("mid") or 0)
+    except Exception:  # noqa: BLE001
+        live = 0.0
+    if live > 0:
+        far = abs(entry - live) / live
+        if far > MAX_ENTRY_DRIFT:
+            return False, (f"سعر الدخول بعيد {far * 100:.0f}% عن السوق "
+                           f"({num(live)}) — تأكد من الرقم.")
+    tid = add_trade(direction, entry, stop, target,
+                    data.get("size"), data.get("note"))
+    d = "شراء 🟢" if direction == "long" else "بيع 🔴"
+    msg = f"✅ انسجّلت الصفقة #{tid} — {d} دخل {num(entry)} · وقف {num(stop)}"
+    if target is not None:
+        msg += f" · هدف {num(target)}"
+    return True, msg
+
+
 def _planned_r(t):
     if t["target"] is None:
         return None
@@ -12311,6 +12430,20 @@ def selftest() -> int:
     print("== news live ==", len(_news_fetch()) if NEWS_LIVE else "off")
     print("== trade parse ==", str(parse_trade("سجل شراء 4075 وقف 4069 هدف 4085"))
           .replace("\n", " ")[:120])
+    # The panel's two new paths: the book it reads and the write it performs.
+    # Both are exercised WITHOUT touching the journal -- trade_log only reads,
+    # and open_trade is called on an input it must refuse, so the owner's book
+    # is exactly as empty after --selftest as before it.
+    try:
+        log = trade_log()
+        print("== trade log ==", f"open={len(log['open'])} "
+              f"closed={len(log['closed'])} equity={log['equity']:.2f} "
+              f"live={log['live']}")
+    except Exception as exc:  # noqa: BLE001 - a diagnostic must not crash
+        print("== trade log == DEAD", exc)
+    ok, why = open_trade({"direction": "long", "entry": 1, "stop": 2})
+    print("== panel trade guard ==", "ok (refused)" if not ok else "BROKEN",
+          "|", why)
     return 0
 
 

@@ -174,6 +174,22 @@ def panel_json() -> bytes:
                       ensure_ascii=False).encode()
 
 
+def trades_json() -> bytes:
+    """The book for the panel: open trades, recent closes, equity, stats.
+
+    Built by `desk.trade_log()`, the one function that turns the journal into
+    data, so the page cannot quote a figure the chat would contradict. A dead
+    read returns an empty book with an error flag rather than a 500: the owner
+    must still be able to reach the switches when the quote feed is down.
+    """
+    try:
+        return json.dumps(desk.trade_log(), ensure_ascii=False).encode()
+    except Exception as exc:  # noqa: BLE001 - a dead read must not 500 the panel
+        print(f"trade log failed: {exc}", flush=True)
+        return json.dumps({"error": "read failed", "open": [], "closed": [],
+                           "equity": None}, ensure_ascii=False).encode()
+
+
 def map_json(force: bool = False) -> bytes:
     now = time.monotonic()
     with _MAP_LOCK:
@@ -456,6 +472,9 @@ class Health(BaseHTTPRequestHandler):
         if path == "/panel.json":
             self._send_raw(200, "application/json; charset=utf-8", panel_json())
             return
+        if path == "/panel/trades":
+            self._send_raw(200, "application/json; charset=utf-8", trades_json())
+            return
         try:
             with open(PANEL_PATH, "rb") as fh:
                 self._send_raw(200, "text/html; charset=utf-8", fh.read())
@@ -490,6 +509,47 @@ class Health(BaseHTTPRequestHandler):
             self._send(400, {"error": "ما زبط التغيير"})
             return
         self._send_raw(200, "application/json; charset=utf-8", panel_json())
+
+    def _post_trade(self) -> None:
+        """Record a trade from the panel, and return the whole book back.
+
+        This is the ONE write on the panel that moves money, so it is checked
+        harder than a switch flip: the owner cookie (signed, expiring) plus a
+        JSON content type. A cross-site form can send a simple POST, but it
+        cannot set `Content-Type: application/json` without a preflight this
+        server never answers, so a hostile page cannot open a trade the owner
+        would later read as a real loss.
+
+        The validation and the insert both live in `desk.open_trade`, the same
+        door the chat uses -- the page cannot accept a trade the chat refuses.
+        """
+        if not OWNER_KEY:
+            self._send(503, {"error": "لوحة التحكم مطفّية — ما في مفتاح مضبوط"})
+            return
+        if not _owner_ok(self._owner_cookie()):
+            self._send(401, {"error": "login required"})
+            return
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        if "application/json" not in ctype:
+            self._send(415, {"error": "لازم JSON"})
+            return
+        body = self._json_body()
+        if body is None:
+            self._send(400, {"error": "طلب غير صالح"})
+            return
+        try:
+            ok, msg = desk.open_trade(body)
+        except Exception as exc:  # noqa: BLE001 - a bad body must not 500 the panel
+            print(f"panel trade failed: {exc}", flush=True)
+            self._send(400, {"error": "ما زبطت الصفقة"})
+            return
+        if not ok:
+            self._send(400, {"error": msg, "ok": False})
+            return
+        self._send_raw(200, "application/json; charset=utf-8",
+                       json.dumps({"ok": True, "message": msg,
+                                   "book": json.loads(trades_json())},
+                                  ensure_ascii=False).encode())
 
     def _client(self) -> str:
         # Render terminates TLS and forwards the real address here.
@@ -595,6 +655,9 @@ class Health(BaseHTTPRequestHandler):
         if path == "/panel.json":
             self._post_panel()
             return
+        if path == "/panel/trade":
+            self._post_trade()
+            return
         if not OWNER_KEY:
             self._send(503, {"error": "لوحة التحكم مطفّية — ما في مفتاح مضبوط"})
             return
@@ -623,7 +686,7 @@ class Health(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 - http.server API
         path = self.path.split("?")[0].rstrip("/") or "/"
-        if path in ("/panel.json", "/panel-login"):
+        if path in ("/panel.json", "/panel-login", "/panel/trade"):
             self._post_panel_or_login(path)
             return
         if path in ("/ask", "/reserve", "/subscribe"):
@@ -688,7 +751,7 @@ class Health(BaseHTTPRequestHandler):
         # gate password is shared with friends, so a panel behind it would hand
         # them the switches. These routes answer only to the owner cookie.
         if path in ("/panel", "/panel.json", "/panel.webmanifest",
-                    "/panel-login"):
+                    "/panel-login", "/panel/trades"):
             self._panel_route(path)
             return
         if not self._allowed(path) and not _gate_ok(self._cookie()):

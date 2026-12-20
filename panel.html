@@ -87,6 +87,65 @@
     color:var(--txt); font-family:inherit; cursor:pointer;
   }
   .install:active { background:var(--card2); }
+  .equity { background:var(--card); border:1px solid var(--line); border-radius:13px;
+            padding:14px 16px; margin-bottom:11px; text-align:center; }
+  .eq-lab { color:var(--mut); font-size:11px; margin-bottom:3px; }
+  .eq-val { font-size:23px; font-weight:700; letter-spacing:-0.4px; }
+  .eq-sub { color:var(--mut); font-size:11px; margin-top:3px; }
+  .tabs { display:flex; gap:7px; margin-bottom:11px; }
+  .tab { flex:1; padding:9px; font-size:12.5px; font-weight:600; font-family:inherit;
+         border-radius:10px; border:1px solid var(--line); background:var(--card);
+         color:var(--mut); cursor:pointer; }
+  .tab.on { background:var(--card2); color:var(--txt); border-color:var(--mut); }
+  .tlist { display:flex; flex-direction:column; gap:9px; }
+  .tcard { background:var(--card); border:1px solid var(--line); border-radius:13px;
+           padding:12px 14px; }
+  .tcard.win { border-right:3px solid #37d67a; }
+  .tcard.loss { border-right:3px solid #ff6b6b; }
+  .tcard.flat { border-right:3px solid var(--mut); }
+  .trow1 { display:flex; justify-content:space-between; align-items:center;
+           margin-bottom:7px; }
+  .tid { font-size:11px; color:var(--mut); }
+  .tdir { font-size:13px; font-weight:700; }
+  .tnums { display:flex; gap:13px; font-size:12px; flex-wrap:wrap; }
+  .tnums span { color:var(--mut); }
+  .tnums b { color:var(--txt); font-weight:600; }
+  .tbar { height:5px; border-radius:3px; background:var(--card2); margin-top:10px;
+          overflow:hidden; position:relative; }
+  .tfill { height:100%; border-radius:3px; background:#37d67a; transition:width .4s; }
+  .tfill.neg { background:#ff6b6b; }
+  .tmeta { display:flex; justify-content:space-between; font-size:11px;
+           color:var(--mut); margin-top:6px; }
+  .tres { font-size:12px; font-weight:600; }
+  .tres.win { color:#37d67a; }
+  .tres.loss { color:#ff6b6b; }
+  .empty { text-align:center; color:var(--mut); font-size:12.5px; padding:20px 0; }
+  .add { width:100%; margin-top:11px; padding:12px; font-size:13px; font-weight:600;
+         border-radius:11px; border:1px dashed var(--line); background:transparent;
+         color:var(--txt); font-family:inherit; cursor:pointer; }
+  .form { background:var(--card); border:1px solid var(--line); border-radius:13px;
+          padding:14px; margin-top:11px; }
+  .form label { display:block; font-size:12px; color:var(--mut); margin-bottom:11px; }
+  .form input { display:block; width:100%; margin-top:5px; padding:10px 11px;
+                font-size:14px; font-family:inherit; border-radius:9px;
+                border:1px solid var(--line); background:var(--card2);
+                color:var(--txt); box-sizing:border-box; }
+  .opt { font-size:10.5px; opacity:.7; }
+  .seg { display:flex; gap:7px; margin-bottom:13px; }
+  .segbtn { flex:1; padding:10px; font-size:13px; font-weight:600; font-family:inherit;
+            border-radius:9px; border:1px solid var(--line); background:var(--card2);
+            color:var(--mut); cursor:pointer; }
+  .segbtn.on { background:var(--txt); color:var(--card); border-color:var(--txt); }
+  .calc { font-size:12px; color:var(--mut); margin-bottom:11px; line-height:1.6;
+          min-height:18px; }
+  .calc b { color:var(--txt); }
+  .formbtns { display:flex; gap:7px; }
+  .save, .cancel { flex:1; padding:11px; font-size:13px; font-weight:600;
+                   font-family:inherit; border-radius:10px; cursor:pointer;
+                   border:1px solid var(--line); }
+  .save { background:var(--txt); color:var(--card); border-color:var(--txt); }
+  .save:disabled { opacity:.5; cursor:wait; }
+  .cancel { background:var(--card2); color:var(--txt); }
   footer { text-align:center; color:var(--mut); font-size:11px; margin-top:22px; }
 </style>
 </head>
@@ -104,6 +163,46 @@
   <button id="openAll">افتح كل الفلاتر</button>
   <button id="closeAll">اقفل كل الفلاتر</button>
 </div>
+
+<h2>الصفقات</h2>
+<div class="equity">
+  <div class="eq-lab">رأس المال</div>
+  <div class="eq-val" id="equity">—</div>
+  <div class="eq-sub" id="equitySub"></div>
+</div>
+
+<div class="tabs">
+  <button class="tab on" id="tabOpen" type="button">مفتوحة</button>
+  <button class="tab" id="tabClosed" type="button">مغلقة</button>
+</div>
+
+<div id="tradeList" class="tlist"></div>
+
+<button class="add" id="addToggle" type="button">➕ سجّل صفقة جديدة</button>
+<form class="form" id="tradeForm" hidden>
+  <div class="seg">
+    <button type="button" class="segbtn on" id="segLong" data-dir="long">شراء 🟢</button>
+    <button type="button" class="segbtn" id="segShort" data-dir="short">بيع 🔴</button>
+  </div>
+  <label>سعر الدخول
+    <input id="fEntry" type="number" step="0.01" inputmode="decimal" required>
+  </label>
+  <label>الوقف
+    <input id="fStop" type="number" step="0.01" inputmode="decimal" required>
+  </label>
+  <label>الهدف <span class="opt">(اختياري)</span>
+    <input id="fTarget" type="number" step="0.01" inputmode="decimal">
+  </label>
+  <label>الحجم <span class="opt">(اختياري)</span>
+    <input id="fSize" type="number" step="0.01" inputmode="decimal">
+  </label>
+  <div class="calc" id="calc"></div>
+  <div class="err" id="formErr"></div>
+  <div class="formbtns">
+    <button type="submit" class="save" id="fSave">سجّل الصفقة</button>
+    <button type="button" class="cancel" id="fCancel">إلغاء</button>
+  </div>
+</form>
 
 <button class="install" id="install" type="button" hidden>
   ⬇️ نزّل اللوحة كتطبيق عالموبايل
@@ -215,10 +314,226 @@ async function load() {
     $('dot').classList.add('stale');
     $('live').textContent = 'ما في اتصال';
   }
+  loadBook();
 }
 
 $('openAll').addEventListener('click', () => bulk('open_all'));
 $('closeAll').addEventListener('click', () => bulk('close_all'));
+
+/* ---------- the book ----------
+ * Read from /panel/trades, which is built by desk.trade_log() -- the same
+ * function that feeds the chat's cards. Nothing here computes money or R; it
+ * only formats what the desk already decided, so the page and the chat cannot
+ * disagree about a trade's result.
+ */
+let BOOK = { open: [], closed: [] };
+let TAB = 'open';
+let DIR = 'long';
+
+const money = (v) => v == null ? '—'
+  : (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(2) + '$';
+const px = (v) => v == null ? '—'
+  : Number(v).toLocaleString('en-US', { minimumFractionDigits: 2,
+                                       maximumFractionDigits: 2 });
+const num = (v, d = 2) => v == null ? '—' : Number(v).toFixed(d);
+
+function tradeCard(t) {
+  const el = document.createElement('div');
+  el.className = 'tcard';
+  const dirTxt = t.direction === 'long' ? 'شراء 🟢' : 'بيع 🔴';
+  const open = t.status === 'open';
+
+  if (!open) {
+    const won = (t.r ?? 0) > 0;
+    el.classList.add(won ? 'win' : 'loss');
+    const why = { target: '✅ الهدف', stop: '❌ الوقف', manual: '🔒 يدوي' }[t.result]
+                || ('⚪ ' + (t.result || 'مغلقة'));
+    el.innerHTML =
+      '<div class="trow1"><span class="tid">#' + t.id + '</span>' +
+      '<span class="tres ' + (won ? 'win' : 'loss') + '">' + why +
+      ' · ' + (t.r == null ? '—' : (t.r >= 0 ? '+' : '') + num(t.r) + 'R') +
+      '</span></div>' +
+      '<div class="tnums"><span>دخل <b>' + px(t.entry) + '</b></span>' +
+      '<span>خرج <b>' + px(t.exit_price) + '</b></span>' +
+      '<span>' + dirTxt + '</span>' +
+      '<span>' + money(t.money) + '</span></div>';
+    return el;
+  }
+
+  const p = t.progress;
+  const rNow = t.r_now;
+  const cls = rNow == null ? '' : (rNow >= 0 ? '' : ' neg');
+  el.innerHTML =
+    '<div class="trow1"><span class="tid">#' + t.id + ' · مفتوحة</span>' +
+    '<span class="tdir">' + dirTxt + '</span></div>' +
+    '<div class="tnums"><span>دخل <b>' + px(t.entry) + '</b></span>' +
+    '<span>وقف <b>' + px(t.stop) + '</b></span>' +
+    '<span>هدف <b>' + px(t.target) + '</b></span></div>' +
+    (p == null ? '' :
+      '<div class="tbar"><div class="tfill' + cls + '" style="width:' +
+      Math.round(p * 100) + '%"></div></div>') +
+    '<div class="tmeta"><span>' +
+    (rNow == null ? 'السعر ما وصل' : 'الآن ' + (rNow >= 0 ? '+' : '') + num(rNow) + 'R') +
+    '</span><span>' + (t.planned_r == null ? '' : 'الهدف ' + num(t.planned_r) + 'R') +
+    '</span></div>';
+  return el;
+}
+
+function paintBook() {
+  const rows = TAB === 'open' ? BOOK.open : BOOK.closed;
+  const box = $('tradeList');
+  box.innerHTML = '';
+  if (!rows || !rows.length) {
+    const e = document.createElement('div');
+    e.className = 'empty';
+    e.textContent = TAB === 'open' ? 'ما في صفقة مفتوحة هلّق'
+                                   : 'ما في صفقات مغلقة بعد';
+    box.appendChild(e);
+    return;
+  }
+  rows.forEach((t) => box.appendChild(tradeCard(t)));
+}
+
+function paintEquity() {
+  const eq = BOOK.equity;
+  const st = BOOK.start_capital;
+  $('equity').textContent = eq == null ? '—' : eq.toLocaleString('en-US',
+    { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + '$';
+  if (eq != null && st) {
+    const diff = eq - st;
+    $('equitySub').textContent = (diff >= 0 ? '+' : '−') +
+      Math.abs(diff).toFixed(2) + '$ من ' + st.toLocaleString('en-US') + '$';
+  }
+}
+
+async function loadBook() {
+  try {
+    const r = await fetch('/panel/trades', { headers: { 'Accept': 'application/json' } });
+    if (r.status === 401) { location.replace('/panel-login'); return; }
+    if (!r.ok) throw new Error('http ' + r.status);
+    BOOK = await r.json();
+    paintEquity();
+    paintBook();
+  } catch (_) { /* the switches still work when the book does not */ }
+}
+
+$('tabOpen').addEventListener('click', () => {
+  TAB = 'open';
+  $('tabOpen').classList.add('on'); $('tabClosed').classList.remove('on');
+  paintBook();
+});
+$('tabClosed').addEventListener('click', () => {
+  TAB = 'closed';
+  $('tabClosed').classList.add('on'); $('tabOpen').classList.remove('on');
+  paintBook();
+});
+
+/* ---------- the form ----------
+ * The R preview is computed here for the owner's eye, but it is NEVER the
+ * authority: the server re-validates every field and refuses a stop on the
+ * wrong side of the entry. This is a courtesy, not a check.
+ */
+$('addToggle').addEventListener('click', () => {
+  const f = $('tradeForm');
+  f.hidden = !f.hidden;
+  $('addToggle').hidden = !f.hidden;
+  if (!f.hidden) { $('fEntry').focus(); recalc(); }
+});
+
+$('fCancel').addEventListener('click', () => {
+  $('tradeForm').hidden = true;
+  $('addToggle').hidden = false;
+  $('tradeForm').reset();
+  $('formErr').classList.remove('on');
+  $('calc').textContent = '';
+});
+
+document.querySelectorAll('.segbtn').forEach((b) => {
+  b.addEventListener('click', () => {
+    DIR = b.dataset.dir;
+    document.querySelectorAll('.segbtn').forEach((x) =>
+      x.classList.toggle('on', x === b));
+    recalc();
+  });
+});
+
+function recalc() {
+  const e = parseFloat($('fEntry').value);
+  const s = parseFloat($('fStop').value);
+  const t = parseFloat($('fTarget').value);
+  const out = $('calc');
+  if (!isFinite(e) || !isFinite(s)) { out.textContent = ''; return; }
+  const risk = Math.abs(e - s);
+  if (!risk) { out.textContent = ''; return; }
+  const d = DIR === 'long' ? 1 : -1;
+  const wrong = d === 1 ? s >= e : s <= e;
+  if (wrong) {
+    out.innerHTML = '<b style="color:#ff6b6b">⚠️ الوقف عالجهة الغلط</b>';
+    return;
+  }
+  let html = 'المخاطرة <b>' + risk.toFixed(2) + '</b> نقطة';
+  if (isFinite(t)) {
+    const rw = ((t - e) * d) / risk;
+    html += ' · المكافأة <b>' + (rw >= 0 ? '+' : '') + rw.toFixed(2) + 'R</b>';
+    if (rw > 0 && rw < 1) {
+      html += '<br><span style="color:#ffb3ae">⚠️ أقل من 1R — خاطرة أكبر من المكسب</span>';
+    }
+  }
+  // The same drift check the server enforces, shown BEFORE he submits: a
+  // rejected form teaches nothing, a warning next to the number does.
+  const live = BOOK.live;
+  if (live > 0) {
+    const far = Math.abs(e - live) / live;
+    if (far > 0.03) {
+      html += '<br><span style="color:#ff6b6b">⚠️ السعر بعيد ' +
+              Math.round(far * 100) + '% عن السوق (' + px(live) + ')</span>';
+    }
+  }
+  out.innerHTML = html;
+}
+['fEntry', 'fStop', 'fTarget'].forEach((id) =>
+  $(id).addEventListener('input', recalc));
+
+$('tradeForm').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const btn = $('fSave');
+  const err = $('formErr');
+  err.classList.remove('on');
+  btn.disabled = true;
+  try {
+    const r = await fetch('/panel/trade', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        direction: DIR,
+        entry: $('fEntry').value,
+        stop: $('fStop').value,
+        target: $('fTarget').value || null,
+        size: $('fSize').value || null
+      })
+    });
+    if (r.status === 401) { location.replace('/panel-login'); return; }
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      err.textContent = data.error || 'ما زبطت الصفقة';
+      err.classList.add('on');
+      return;
+    }
+    BOOK = data.book || BOOK;
+    paintEquity();
+    TAB = 'open';
+    $('tabOpen').classList.add('on'); $('tabClosed').classList.remove('on');
+    paintBook();
+    $('tradeForm').reset();
+    $('tradeForm').hidden = true;
+    $('addToggle').hidden = false;
+    $('calc').textContent = '';
+    showErr(data.message || '✅ انسجّلت');
+  } catch (_) {
+    err.textContent = 'ما في اتصال — جرّب كمان مرة';
+    err.classList.add('on');
+  } finally { btn.disabled = false; }
+});
 
 /* ---------- install to the home screen ----------
  * The button must NEVER stay hidden just because the browser did not offer a

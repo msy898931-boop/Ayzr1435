@@ -978,5 +978,217 @@ class PanelTest(_Base):
         self.assertIn('id="install"', text)
 
 
+class PanelTradeTest(_Base):
+    """Recording a trade from the panel.
+
+    The property that matters is not "the form posts" -- it is that a trade
+    entered on the page is the SAME row the chat reads, and that a hand-typed
+    price which cannot be a real trade is refused rather than stored. A wrong
+    row here is a wrong number in the owner's equity, so every case below is
+    about money, not markup.
+
+    Each test points the journal at a temp file: a panel test that appends to
+    the real one hands the live desk a trade nobody opened.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        import bot
+        self.bot = bot
+        self._old_db = bot.DB_PATH
+        self._dbdir = tempfile.mkdtemp()
+        bot.DB_PATH = pathlib.Path(self._dbdir) / "journal.db"
+        bot._init_db()
+        # A fixed quote, so the drift guard is a known quantity rather than a
+        # function of whatever gold did while the suite ran.
+        self._old_quote = bot.quote
+        bot.quote = lambda *a, **k: {"mid": 4000.0}
+
+    def tearDown(self) -> None:
+        self.bot.quote = self._old_quote
+        self.bot.DB_PATH = self._old_db
+        shutil.rmtree(self._dbdir, ignore_errors=True)
+        super().tearDown()
+
+    def owner_login(self, key: str = OWNER_KEY) -> tuple[int, str]:
+        req = urllib.request.Request(
+            self.base + "/panel-login",
+            data=json.dumps({"key": key}).encode(),
+            headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, r.headers.get("Set-Cookie") or ""
+        except urllib.error.HTTPError as e:
+            return e.code, e.headers.get("Set-Cookie") or ""
+
+    def post_trade(self, body, cookie: str | None = None,
+                   ctype: str = "application/json") -> tuple[int, bytes]:
+        raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+        req = urllib.request.Request(
+            self.base + "/panel/trade", data=raw,
+            headers={"Content-Type": ctype}, method="POST")
+        if cookie:
+            req.add_header("Cookie", cookie)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+
+    def cookie(self) -> str:
+        _, raw = self.owner_login()
+        return raw.split(";")[0]
+
+    # ---- auth: a write that moves money is the last thing to leave open ----
+
+    def test_a_trade_without_the_owner_cookie_is_refused(self):
+        code, _ = self.post_trade(
+            {"direction": "long", "entry": 4000, "stop": 3992})
+        self.assertEqual(code, 401)
+        self.assertEqual(self.bot.open_trades(), [],
+                         "an unauthenticated POST opened a trade")
+
+    def test_the_shared_gate_password_cannot_open_a_trade(self):
+        """A friend holds the gate cookie. He must not hold the book."""
+        _, gate_cookie = self.login()
+        code, _ = self.post_trade(
+            {"direction": "long", "entry": 4000, "stop": 3992},
+            cookie=gate_cookie.split(";")[0])
+        self.assertEqual(code, 401)
+        self.assertEqual(self.bot.open_trades(), [])
+
+    def test_a_form_post_is_refused_even_with_the_owner_cookie(self):
+        """The CSRF guard: a cross-site form can send a simple POST but cannot
+        set a JSON content type without a preflight this server never answers.
+        Without this check a hostile page could open a trade in his book."""
+        code, _ = self.post_trade(
+            b"direction=long&entry=4000&stop=3992",
+            cookie=self.cookie(),
+            ctype="application/x-www-form-urlencoded")
+        self.assertEqual(code, 415)
+        self.assertEqual(self.bot.open_trades(), [])
+
+    def test_reading_the_book_needs_the_owner_cookie(self):
+        code, _, _ = self.get("/panel/trades")
+        self.assertEqual(code, 401)
+
+    # ---- the write itself ----
+
+    def test_a_trade_from_the_panel_is_the_row_the_chat_reads(self):
+        """One journal, not two: the page must not keep a parallel book that
+        drifts from the cards the owner gets in Telegram."""
+        code, body = self.post_trade(
+            {"direction": "long", "entry": 4000, "stop": 3992, "target": 4016},
+            cookie=self.cookie())
+        self.assertEqual(code, 200)
+        data = json.loads(body)
+        self.assertTrue(data["ok"])
+        rows = self.bot.open_trades()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["entry"], 4000.0)
+        self.assertEqual(rows[0]["stop"], 3992.0)
+        self.assertEqual(rows[0]["target"], 4016.0)
+        # The chat's own renderer must show it, with no second code path.
+        self.assertIn("#1", self.bot.card_open())
+
+    def test_the_post_returns_the_whole_book_so_the_page_repaints_once(self):
+        cookie = self.cookie()
+        code, body = self.post_trade(
+            {"direction": "long", "entry": 4000, "stop": 3992}, cookie=cookie)
+        self.assertEqual(code, 200)
+        book = json.loads(body)["book"]
+        self.assertEqual(len(book["open"]), 1)
+        self.assertEqual(book["equity"], self.bot.START_CAPITAL)
+        self.assertIn("live", book)
+
+    def test_the_book_lists_open_before_closed_and_carries_the_equity(self):
+        self.bot.add_trade("long", 4000, 3992, 4016)
+        self.bot.add_trade("long", 4000, 3992, 4016)
+        self.bot._settle(1, "target", 4016, 2.0)
+        book = self.bot.trade_log()
+        self.assertEqual(len(book["open"]), 1)
+        self.assertEqual(len(book["closed"]), 1)
+        self.assertEqual(book["closed"][0]["status"], "closed")
+        self.assertNotEqual(book["equity"], self.bot.START_CAPITAL,
+                            "a closed trade must move the equity")
+
+    def test_an_open_trade_reports_progress_toward_its_target(self):
+        """Halfway from entry to target reads 0.5, and that is what the page's
+        progress bar is drawn from."""
+        self.bot.add_trade("long", 4000, 3992, 4016)
+        self.bot.quote = lambda *a, **k: {"mid": 4008.0}
+        row = self.bot.trade_log()["open"][0]
+        self.assertAlmostEqual(row["progress"], 0.5)
+        self.assertAlmostEqual(row["r_now"], 1.0)
+
+    def test_a_trade_with_no_target_has_no_progress(self):
+        """A guessed progress bar is a lie the owner would trade on."""
+        self.bot.add_trade("long", 4000, 3992, None)
+        row = self.bot.trade_log()["open"][0]
+        self.assertIsNone(row["progress"])
+        self.assertIsNone(row["planned_r"])
+
+    # ---- what must be refused ----
+
+    def test_a_stop_on_the_wrong_side_is_refused(self):
+        cookie = self.cookie()
+        code, body = self.post_trade(
+            {"direction": "long", "entry": 4000, "stop": 4010}, cookie=cookie)
+        self.assertEqual(code, 400)
+        self.assertIn("تحت الدخول", json.loads(body)["error"])
+        self.assertEqual(self.bot.open_trades(), [])
+
+    def test_a_target_on_the_wrong_side_is_refused(self):
+        cookie = self.cookie()
+        code, _ = self.post_trade(
+            {"direction": "short", "entry": 4000, "stop": 4010, "target": 4020},
+            cookie=cookie)
+        self.assertEqual(code, 400)
+        self.assertEqual(self.bot.open_trades(), [])
+
+    def test_a_missing_stop_is_refused(self):
+        """No stop means no R, and the desk measures everything in R."""
+        code, _ = self.post_trade(
+            {"direction": "long", "entry": 4000}, cookie=self.cookie())
+        self.assertEqual(code, 400)
+        self.assertEqual(self.bot.open_trades(), [])
+
+    def test_a_price_far_from_the_market_is_refused(self):
+        """A slipped digit still saves fine and then grades to an absurd R the
+        owner would read as a real result. 4000 is the quote; 4400 is not."""
+        code, body = self.post_trade(
+            {"direction": "long", "entry": 4400, "stop": 4392},
+            cookie=self.cookie())
+        self.assertEqual(code, 400)
+        self.assertIn("بعيد", json.loads(body)["error"])
+        self.assertEqual(self.bot.open_trades(), [])
+
+    def test_a_trade_logged_slightly_late_still_passes(self):
+        """The drift band must not refuse a real trade entered an hour after
+        the fact -- only one that cannot be today's price."""
+        code, _ = self.post_trade(
+            {"direction": "long", "entry": 4010, "stop": 4002},
+            cookie=self.cookie())
+        self.assertEqual(code, 200)
+        self.assertEqual(len(self.bot.open_trades()), 1)
+
+    def test_a_dead_quote_does_not_block_the_write(self):
+        """The feed is the thing most likely to be down when he wants to record
+        a trade; a guard must not become a lockout."""
+        def boom(*a, **k):
+            raise RuntimeError("feed down")
+        self.bot.quote = boom
+        code, _ = self.post_trade(
+            {"direction": "long", "entry": 4000, "stop": 3992},
+            cookie=self.cookie())
+        self.assertEqual(code, 200)
+        self.assertEqual(len(self.bot.open_trades()), 1)
+
+    def test_a_malformed_body_is_a_400_not_a_500(self):
+        code, _ = self.post_trade(b"not json", cookie=self.cookie())
+        self.assertEqual(code, 400)
+        self.assertEqual(self.bot.open_trades(), [])
+
+
 if __name__ == "__main__":
     unittest.main()
