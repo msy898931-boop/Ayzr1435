@@ -4222,7 +4222,12 @@ def advisor_facts(payload: dict) -> str:
         if t is None and r is None:
             continue
         word = "صاعد" if t == 1 else "هابط" if t == -1 else "عرضي"
-        lines.append(f"فريم {tf}: {word}" + (f" · RSI {r:.0f}" if isinstance(r, (int, float)) else ""))
+        # The LABEL must be the Arabic name, not the raw code. Handing over "1d"
+        # let the model read it as "١د" = one MINUTE and describe the daily
+        # frame as a small one -- a factual error the sheet itself caused.
+        label = TF_AR.get(tf, tf)
+        lines.append(f"فريم {label}: {word}"
+                     + (f" · RSI {r:.0f}" if isinstance(r, (int, float)) else ""))
     if isinstance(d.get("adx"), (int, float)):
         lines.append(f"ADX 15د: {d['adx']:.0f}")
     p = d.get("plan")

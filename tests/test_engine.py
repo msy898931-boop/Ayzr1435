@@ -7486,6 +7486,20 @@ class AdvisorFactsTest(unittest.TestCase):
         self.assertIn("4,100.00", facts)
         self.assertNotIn("توصية المكتب: شراء", facts)
 
+    def test_the_frames_are_named_in_arabic_not_in_code(self):
+        # The sheet once said "فريم 1d", which the model read as "١د" = one
+        # MINUTE and then described the daily frame as a small one. A fact
+        # sheet that causes a factual error is worse than a short one.
+        facts = bot.advisor_facts({
+            "live": 4100.0,
+            "trends": {"1d": -1, "4h": -1, "1h": -1, "15m": 1},
+            "rsis": {"1d": 40.0, "4h": 42.0, "1h": 38.0, "15m": 56.0}})
+        for code in ("1d", "4h", "1h", "15m"):
+            self.assertNotIn(code, facts,
+                             f"the raw frame code {code} leaked to the model")
+        for label in ("يومي", "4س", "1س", "15د"):
+            self.assertIn(label, facts, f"the Arabic label {label} is missing")
+
     def test_an_empty_question_is_refused_before_any_call(self):
         got = bot.advisor_ask("", {"live": 4100.0})
         self.assertFalse(got["ok"])
