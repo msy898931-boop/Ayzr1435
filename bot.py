@@ -2659,11 +2659,21 @@ def _sticky_load() -> dict:
 
 
 def _sticky_save(pool: dict) -> None:
-    body = json.dumps({"lvls": sorted(set(pool.get("lvls") or [])),
-                       "zones": sorted(set(pool.get("zones") or [])),
-                       "liq": sorted(set(pool.get("liq") or [])),
-                       "touches": {f"{p:.2f}": n for p, n
-                                   in (pool.get("touches") or {}).items()}},
+    # Prices arrive as floats from _sticky_load but as STRINGS from the pinned
+    # backup (JSON object keys are always strings). Coercing here is what keeps
+    # a restore from crashing on `f"{p:.2f}"` -- and that crash used to abort
+    # the whole restore, losing the plans, the seats and the push subscriptions
+    # that come after it.
+    touches = {}
+    for p, n in (pool.get("touches") or {}).items():
+        try:
+            touches[f"{float(p):.2f}"] = int(n)
+        except (TypeError, ValueError):
+            continue
+    body = json.dumps({"lvls": sorted({float(x) for x in pool.get("lvls") or []}),
+                       "zones": sorted({float(x) for x in pool.get("zones") or []}),
+                       "liq": sorted({float(x) for x in pool.get("liq") or []}),
+                       "touches": touches},
                       ensure_ascii=False, indent=1)
     # Write only when the pool actually changed: the map re-reads every hour, and
     # an unchanged pool must not churn the file (or its mtime).
@@ -8873,9 +8883,15 @@ def restore_journal(tg: Telegram) -> int:
         save_settings(panel_state())
     # The sticky pool outlives the container too: a restart must not forget the
     # levels the owner was watching, so restore it when the file is absent.
+    # Guarded: a bad section must cost only ITSELF. This used to raise and take
+    # the plans, the seats and the push subscriptions down with it, so a restart
+    # silently restored nothing after the sticky pool.
     sticky = blob.get("sticky")
     if isinstance(sticky, dict) and not STICKY_PATH.exists():
-        _sticky_save(sticky)
+        try:
+            _sticky_save(sticky)
+        except Exception as exc:  # noqa: BLE001 - one section must not kill the rest
+            print("restore: sticky skipped:", exc, flush=True)
     # The phones, restored the same way: only when the file is absent, so a
     # phone that subscribed after the last backup is never dropped by it.
     _push_subs_restore(blob.get("push_subs"))

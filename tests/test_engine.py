@@ -4492,6 +4492,42 @@ class StickyLevelsTest(unittest.TestCase):
         self.assertIn(4050.0, out["sup"])
         self.assertEqual([z for z, _ in out["sell"]], [4120.0])
 
+    def test_the_backup_round_trip_through_json_does_not_crash(self):
+        # The live failure: _dump_journal hands _sticky_save a dict that came
+        # straight out of JSON, so `touches` keys are STRINGS, and
+        # `f"{p:.2f}"` raised ValueError. In production that killed the whole
+        # restore thread -- the plans and seats after it never loaded.
+        bot._sticky_map(4100.0, [], [4050.0], [(4120.0, 4)], [], [], [])
+        pinned = json.loads(json.dumps(bot._dump_journal()))   # what Telegram stores
+        bot.STICKY_PATH.unlink()
+        bot._sticky_save(pinned["sticky"])                     # must not raise
+        got = bot._sticky_load()
+        self.assertEqual(got["touches"], {4120.0: 4})
+
+    def test_a_bad_pool_costs_only_itself_in_a_restore(self):
+        # The same failure, one layer up: restore_journal must not let the
+        # sticky section abort the sections that follow it.
+        bot.STICKY_PATH.unlink(missing_ok=True)
+        blob = {"sticky": {"touches": {"not-a-price": 3}},
+                "seats": [], "plans": [], "allow": []}
+        saved = bot._sticky_save
+
+        def boom(_pool):
+            raise ValueError("bad pool")
+
+        bot._sticky_save = boom
+        try:
+            with unittest.mock.patch.object(bot, "_pinned_chats", return_value=[]), \
+                 unittest.mock.patch.object(bot, "all_trades", return_value=[]), \
+                 unittest.mock.patch.object(bot.Telegram, "call",
+                                            return_value={"result": {}}), \
+                 unittest.mock.patch.object(bot.Telegram, "file_bytes",
+                                            return_value=json.dumps(blob).encode()):
+                # Must return, not raise -- the guard is the point.
+                bot.restore_journal(bot.Telegram("x"))
+        finally:
+            bot._sticky_save = saved
+
 
 class ChatSplitTest(unittest.TestCase):
     """The owner keeps the market chatter; the world follows the trades.
