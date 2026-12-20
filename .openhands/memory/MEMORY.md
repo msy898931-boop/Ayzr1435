@@ -1,3 +1,29 @@
+## MarketDesk — the owner's web panel (2026-11-17)
+
+- ⭐ **"Add a shortcut" is what you get when there is NO install button.** Proved
+  with Chromium 156 over CDP against the live site: `getInstallabilityErrors`
+  returned `[]` and `beforeinstallprompt` fired under every UA (Android,
+  Telegram WebView, iOS). The PWA was always installable. The bug: `#install`
+  stayed `hidden` unless the event fired, so when a browser withheld it he had
+  no button and fell back to the menu, which only offers "add a shortcut". Fixed
+  with a 1.5s timer that shows the button anyway (gate/app/panel).
+- ⭐ **The panel gets its OWN key, never the gate password.** The gate password
+  is shared with friends, so a panel behind it would hand them the switches.
+  `DESK_OWNER_KEY` + `desk_owner` cookie + its own throttle. **Empty key =
+  panel CLOSED (503); it never falls back to the gate.** Verified live: gate
+  password at /panel-login = 401, owner key at /gate = 401, a real gate cookie
+  at /panel.json = 401.
+- ⭐ **Two surfaces, one function.** `desk.panel_items()` (list + labels from
+  `GATE_LABELS`) and `desk.apply_panel_action()` (the flip); the Telegram
+  dispatcher now calls that same function instead of its own copy, so the page
+  and the card cannot disagree.
+- ⭐ **A second app needs a different `id`, `start_url` AND icons.** A shared
+  `id` makes Android treat them as one app, so "install" adds a shortcut to the
+  wrong screen. The panel has `id=/panel`, its own `panel-*.png` icons.
+- 745 tests (727 + 18 panel). ruff/mypy: zero NEW findings vs HEAD (modern ruff
+  reports 44 on bot.py, not the stale baseline's 16 -- compare rule SETS, not
+  totals). `DOSSIER-AR.md`/`charts/` left untracked on purpose.
+
 ## MarketDesk — access is a DENY list (2026-11-17)
 
 - ⭐ **Removing a chat needs a DENY list, not a shorter SEED_CHATS.** Five paths
