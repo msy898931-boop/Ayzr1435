@@ -1097,6 +1097,7 @@ SUBMENUS = {
         [("↩️ رجوع", "menu_back")],
     ],
     "menu_map": [
+        [("📊 شارتات السوق", "charts")],
         [("🗺️ خريطة المناطق", "map"), ("📰 الأخبار", "news")],
         [("⏰ قبل الخبر", "news_prep"), ("🔔 نتيجة خبر", "news_result")],
         [("🎬 السيناريوهات", "scenarios"), ("🔔 المستويات", "levels")],
@@ -1115,7 +1116,7 @@ SUBMENUS = {
 # Buttons only the OWNER sees in the top grid: his private AYZR-team read, the
 # control panel and the book of who is on the bot. `ayzr` is separate -- it goes
 # to the owner AND the AYZR audience he named (see may_use_ayzr / _menu_rows).
-GUEST_HIDDEN_ACTIONS = {"settings", "who", "myread"}
+GUEST_HIDDEN_ACTIONS = {"settings", "who", "myread", "charts"}
 
 
 def _menu_rows(chat: str | None = None) -> list:
@@ -1144,6 +1145,32 @@ def _menu_rows(chat: str | None = None) -> list:
         if kept:
             rows.append(kept)
     return rows
+
+def _filtered_rows(rows: list, chat: str | None = None) -> list:
+    """A submenu with the buttons this chat may not use removed.
+
+    `_menu_rows` already drops the owner's switches from the TOP grid, but the
+    dropdowns were handed out unfiltered -- so an owner-only button placed in a
+    submenu (the charts) was shown to every guest, and only the second lock in
+    handle() stopped it. Hiding a button a tap will refuse is not security, but
+    a refusal a guest never has to meet is better than one he does.
+    """
+    owner = chat is None or is_owner(chat)
+    ayzr_ok = chat is None or may_use_ayzr(chat)
+    out = []
+    for row in rows:
+        kept = []
+        for pair in row:
+            act = pair[1]
+            if act == "ayzr" and not ayzr_ok:
+                continue
+            if act in GUEST_HIDDEN_ACTIONS and not owner:
+                continue
+            kept.append(pair)
+        if kept:
+            out.append(kept)
+    return out
+
 
 # The standing menu button: ONE button pinned at the BOTTOM-LEFT of the screen,
 # not inside a card. It is a persistent reply keyboard, so it stays under every
@@ -1192,6 +1219,8 @@ TEXT_ACTIONS = {
     "/myread": "myread", "myread": "myread",
     "سيناريوهات": "scenarios", "مستويات": "levels", "مفتوحة": "open",
     "فجوات": "gaps", "الفجوات": "gaps", "فجوة": "gaps", "الفجوة": "gaps",
+    "شارت": "charts", "الشارت": "charts", "شارتات": "charts",
+    "الشارتات": "charts", "شارتات السوق": "charts", "charts": "charts",
     "فجوات سعرية": "gaps", "الفجوات السعرية": "gaps", "gaps": "gaps",
     "مسلح": "plans", "المسلحة": "plans", "السيناريوهات المسلحة": "plans",
     "خطط": "plans", "الخطط": "plans",
@@ -1404,6 +1433,40 @@ class Telegram:
                 TimeoutError):
             return None
 
+    def send_photo(self, chat, name: str, data: bytes, caption: str = "") -> dict | None:
+        """Upload an image. Same hand-rolled multipart as send_document.
+
+        A chart is the one message the desk sends that a phone cannot reflow:
+        the caption carries the numbers, the picture carries the levels, and
+        neither can be replaced by the other.
+        """
+        boundary = "----desk" + uuid.uuid4().hex
+        parts: list[bytes] = []
+
+        def field(k: str, v: str) -> None:
+            parts.append(f"--{boundary}\r\nContent-Disposition: form-data; "
+                         f'name="{k}"\r\n\r\n{v}\r\n'.encode())
+
+        field("chat_id", str(chat))
+        if caption:
+            field("caption", caption[:1000])
+            field("parse_mode", "HTML")
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; "
+                     f'name="photo"; filename="{name}"\r\n'
+                     "Content-Type: image/png\r\n\r\n".encode())
+        parts.append(data)
+        parts.append(f"\r\n--{boundary}--\r\n".encode())
+        body = b"".join(parts)
+        req = urllib.request.Request(
+            f"{API}/bot{self.tok}/sendPhoto", data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                return json.loads(r.read().decode()).get("result")
+        except (urllib.error.URLError, urllib.error.HTTPError, ValueError,
+                TimeoutError):
+            return None
+
     def file_bytes(self, file_id: str) -> bytes | None:
         try:
             info = self.call("getFile", {"file_id": file_id}, timeout=30).get("result") or {}
@@ -1451,7 +1514,7 @@ def keyboard_for(action: str, chat: str | None = None) -> dict | None:
         # The expanded list carries every action, plus a row to fold it back.
         return kb(_menu_rows(chat))
     if action in SUBMENUS:
-        return kb(SUBMENUS[action])
+        return kb(_filtered_rows(SUBMENUS[action], chat))
     if action == "settings":
         return settings_keyboard()
     if action == "open":
@@ -2449,6 +2512,92 @@ def _liquidity(live: float) -> tuple[list[float], list[float]]:
     above = [c for c in clusters(highs) if c > live]
     below = [c for c in clusters(lows) if c < live]
     return sorted(above), sorted(below, reverse=True)
+
+
+def box_read(b: list[dict], atr_val: float | None = None,
+             min_bars: int = 6, max_bars: int = 40,
+             width_atr: float = 1.5, tf_minutes: int = 15) -> dict | None:
+    """The tightest recent range the price was TRAPPED in, and the bar that left it.
+
+    The owner reads a chart as "السعر كان محصور ٣ ساعات ونص بصندوق ١٦.٥ نقطة،
+    كسر لتحت بحجم ٣ أضعاف، نزل وارتد". That sentence is four measurements, and
+    each one is computed here rather than eyeballed, so the chart and any card
+    that quotes it say the same thing:
+
+      * the BOX: the longest run of bars whose high-low stayed inside
+        `width_atr` x ATR. Longest, not widest -- a range earns the name by
+        lasting, which is what makes the break matter.
+      * the BREAK: the first bar after the box that CLOSES outside it by a
+        tenth of an ATR (a wick through the edge is noise, a close is a move).
+      * the VOLUME: that bar's tick volume over the MEDIAN of the box's own
+        bars -- "3x normal" is relative to the box it left, not to the day.
+      * the EXTREME and the BOUNCE: the furthest the move reached, and how far
+        price came back off it.
+
+    Returns None when the tape has no qualifying box -- an invented box is
+    worse than no box. Pure over the bars and the ATR, so a test pins it.
+    """
+    if not b or not atr_val or len(b) < min_bars + 2:
+        return None
+    tol = max(0.5, width_atr * atr_val)
+
+    best: tuple[int, int, int, float, float] | None = None
+    last_start = min(len(b) - min_bars, max(0, len(b) - max_bars))
+    for s in range(max(0, len(b) - max_bars), last_start + 1):
+        hi = lo = None
+        for e in range(s, min(len(b) - 1, s + max_bars)):
+            hi = b[e]["high"] if hi is None else max(hi, b[e]["high"])
+            lo = b[e]["low"] if lo is None else min(lo, b[e]["low"])
+            if hi - lo > tol:
+                break
+            n = e - s + 1
+            if n >= min_bars and (best is None or n > best[0]):
+                best = (n, s, e, hi, lo)
+    if best is None:
+        return None
+    n, s, e, hi, lo = best
+
+    eps = max(0.1, 0.1 * atr_val)
+    brk = None
+    for j in range(e + 1, min(len(b), e + 4)):
+        c = b[j]["close"]
+        if c > hi + eps:
+            brk = (j, 1)
+            break
+        if c < lo - eps:
+            brk = (j, -1)
+            break
+
+    vols = [x.get("tickVolume") or 0 for x in b[s:e + 1]]
+    vols = sorted(v for v in vols if v > 0)
+    med = vols[len(vols) // 2] if vols else 0
+
+    out: dict = {
+        "start": s, "end": e, "bars": n,
+        "minutes": n * tf_minutes,
+        "hi": round(hi, 2), "lo": round(lo, 2),
+        "width": round(hi - lo, 2),
+        "break": None,
+    }
+    if brk:
+        j, d = brk
+        out["break"] = {
+            "index": j,
+            "dir": "down" if d < 0 else "up",
+            "close": round(b[j]["close"], 2),
+            "volume": int(b[j].get("tickVolume") or 0),
+            "volume_x": round((b[j].get("tickVolume") or 0) / med, 1) if med else None,
+        }
+        after = b[j:]
+        if d < 0:
+            ext = min(x["low"] for x in after)
+            out["extreme"] = round(ext, 2)
+            out["bounce"] = round(b[-1]["close"] - ext, 2)
+        else:
+            ext = max(x["high"] for x in after)
+            out["extreme"] = round(ext, 2)
+            out["bounce"] = round(ext - b[-1]["close"], 2)
+    return out
 
 
 # ========================================================================
@@ -9746,6 +9895,20 @@ def handle(tg: Telegram, upd: dict, allow: set[str]) -> str | None:
             tg.edit_text(chat, mid, card_settings(), settings_keyboard())
             return "settings"
         action = "settings"
+    if action == "charts" and not is_owner(chat):
+        # The pictures carry the desk's own zones and, when a trade is live, the
+        # owner's entry and size. Same lock as `who`: the button is hidden from
+        # a guest's grid and the tap is refused here as the second lock.
+        tg.send(chat, "⛔ الشارتات للمالك بس.", card_markup("menu", chat))
+        return "charts"
+    if action == "charts":
+        # A picture cannot come back from `dispatch` -- that returns text -- so
+        # this action sends the images itself and answers with a short line.
+        n = charts_send(tg, chat)
+        out = (f"📊 بعتّك {n} شارتات." if n else
+               "⚠️ ما قدرت أرسم الشارتات هلّق — جرّب بعد شوي.")
+        tg.send(chat, out, card_markup("menu", chat))
+        return "charts"
     if action == "who" and not is_owner(chat):
         # The subscriber list is the owner's book: a guest asking for it gets
         # the plain menu instead of the roll of everyone on the bot.
@@ -10311,7 +10474,13 @@ def open_bell_text(m: dict | None = None) -> str:
     live = m["live"]
     q = m.get("q") or {}
     res, sup = _levels(live)
-    lines = [f"🔔 <b>السوق فتح</b> — {SYMBOL}", ""]
+    # The title states what is TRUE, not what the caller hoped. The bell only
+    # rings on an open market, so in production this reads "السوق فتح" -- but a
+    # card that prints "the market opened" above "الحالة: مسكّر" is exactly the
+    # self-contradiction this desk exists to refuse, and --selftest caught it.
+    opened = market_open(q)
+    lines = [f"🔔 <b>{'السوق فتح' if opened else 'قبل الافتتاح'}</b> — {SYMBOL}",
+             ""]
     lines.append(f"السعر <b>{num(live)}</b>")
     prev = q.get("prevClose")
     if prev:
@@ -10321,7 +10490,7 @@ def open_bell_text(m: dict | None = None) -> str:
                          f"({d / float(prev) * 100:+.2f}%)")
         except (TypeError, ValueError):
             pass
-    state = "مفتوح ✅" if market_open(q) else "مسكّر ⛔"
+    state = "مفتوح ✅" if opened else "مسكّر ⛔"
     lines.append(f"الحالة: {state} · 🕒 "
                  f"{datetime.now(timezone(timedelta(hours=TZ_OFFSET_H))):%H:%M}")
     if res or sup:
@@ -10384,14 +10553,61 @@ def maybe_open_bell(tg: Telegram, allow: set[str]) -> None:
             ok = False
             for c in _desk_chats(allow):
                 try:
-                    tg.send(c, text, menu_reply_kb(c))
-                    ok = True
+                    # The RETURN matters: tg.send() answers False on a rejected
+                    # message rather than raising, so "ok = True" here would
+                    # ring a bell that never arrived -- and spend a minute
+                    # rendering charts for a message he cannot see.
+                    if tg.send(c, text, menu_reply_kb(c)):
+                        ok = True
                 except Exception:  # noqa: BLE001
                     continue
             if ok:
                 st["bell_sent"] = today
+                # The bell is the one moment the owner asked for the pictures
+                # himself, so it carries them -- to the OWNER only, and only
+                # after the text landed, so a chart failure never costs him the
+                # bell. One flag guards both, so a restart cannot repeat either.
+                charts_send(tg, _backup_chat())
     st["bell_was_open"] = True
     _save_daily(st)
+
+
+def charts_send(tg: Telegram, chat, g: dict | None = None) -> int:
+    """Send the owner the three pictures, and return how many landed.
+
+    He asked for them by hand once ("جاهز بس يفتح السوق مشان تعملي متل هاد
+    وتبعتلي ياه"), and the code that drew the first set was never kept -- so
+    this is both the reply to that request and the thing that makes the next
+    one unnecessary. Every number on the images is the engine's own: the levels
+    are `_levels`/`_zones`, the trade is `plan_check`, the box is `box_read`.
+
+    The renderer is imported HERE, not at module scope: it is only needed on
+    the rare tick that sends charts, and a broken image module must never stop
+    the desk from trading.
+
+    A closed market still gets pictures 1 and 2 (the levels and the tape are
+    real, they are just not moving); picture 3 needs a plan and is skipped when
+    the engine refuses one -- the desk never draws a trade it would not take.
+    """
+    try:
+        import chart_img
+    except Exception as exc:  # noqa: BLE001 - a view must not break the desk
+        print(f"charts skipped: {type(exc).__name__}", flush=True)
+        return 0
+    try:
+        g = g or chart_img.gather()
+        images = chart_img.build(g)
+    except Exception as exc:  # noqa: BLE001
+        print(f"charts failed: {type(exc).__name__}", flush=True)
+        return 0
+    sent = 0
+    for im in images:
+        try:
+            sent += bool(tg.send_photo(chat, im["name"], im["png"],
+                                       im["caption"]))
+        except Exception:  # noqa: BLE001 - one bad picture must not stop the rest
+            print(f"chart {im['name']} failed", flush=True)
+    return sent
 
 
 def maybe_daily_analysis(tg: Telegram, allow: set[str]) -> None:
@@ -13052,6 +13268,17 @@ def selftest() -> int:
     cw = confirm_watch({})
     print("== confirm ==", (cw or "silent").replace("\n", " ")[:120])
     print("== open_bell ==", open_bell_text().replace("\n", " | ")[:140])
+    # The charts: every frame is drawn, nothing is sent. A renderer that only
+    # fails inside a Telegram upload is a renderer that fails in front of the
+    # owner, so this exercises the same path -- build, not send.
+    try:
+        import chart_img
+        _g = chart_img.gather()
+        _imgs = chart_img.build(_g)
+        print("== charts ==", " | ".join(
+            f"{im['name']} {len(im['png']) // 1024}KB" for im in _imgs))
+    except Exception as exc:  # noqa: BLE001 - a diagnostic must not crash
+        print("== charts == DEAD", type(exc).__name__)
     print("== news live ==", len(_news_fetch()) if NEWS_LIVE else "off")
     print("== trade parse ==", str(parse_trade("سجل شراء 4075 وقف 4069 هدف 4085"))
           .replace("\n", " ")[:120])

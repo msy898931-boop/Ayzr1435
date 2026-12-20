@@ -4188,7 +4188,7 @@ class CollapsibleMenuTest(unittest.TestCase):
             "journal_menu", "daily",
             "who", "howto", "alerts", "help", "collapse", "menu", "settings",
             "menu_back", "menu_analysis", "menu_map", "menu_journal", "myread",
-            "ayzr", "silver", "bitcoin",
+            "ayzr", "silver", "bitcoin", "charts",
         }
         pairs = [p for row in bot.MENU for p in row]
         for rows in bot.SUBMENUS.values():
