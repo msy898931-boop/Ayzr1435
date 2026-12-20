@@ -404,6 +404,55 @@ class DeepLinkTest(unittest.TestCase):
         self.assertIn("trades", self.tabs())
 
 
+class AdStripTest(unittest.TestCase):
+    """The owner's ad gets the top of the page without eating the trade.
+
+    The strip is one line above "best trade now"; the full ad box sits under it
+    and starts COLLAPSED, so the trade is on the first screen. Opening it is the
+    reader's tap. A page that opened the box by itself would push the trade
+    below the fold -- the reason the ad was not simply moved to the top.
+    """
+
+    APP = pathlib.Path(__file__).resolve().parent.parent / "app.html"
+
+    def html(self) -> str:
+        return self.APP.read_text(encoding="utf-8")
+
+    def test_the_strip_sits_above_the_best_trade_box(self):
+        h = self.html()
+        self.assertIn('id="adStrip"', h)
+        self.assertLess(h.index('id="adStrip"'), h.index('id="b-best"'),
+                        "the ad strip must be the first thing on the home tab")
+
+    def test_the_full_ad_box_starts_collapsed(self):
+        h = self.html()
+        box = h.index('id="b-ads"')
+        line = h[box:h.index(">", box) + 1]
+        self.assertIn("hidden", line, "the full ad box must start collapsed")
+
+    def test_load_ads_never_opens_the_box_by_itself(self):
+        h = self.html()
+        start = h.index("async function loadAds")
+        body = h[start:h.index("function toggleAds")]
+        self.assertNotIn("box.hidden = false", body,
+                         "only the reader's tap may open the ad box")
+
+    def test_the_strip_hides_when_there_is_no_ad(self):
+        h = self.html()
+        start = h.index("async function loadAds")
+        body = h[start:h.index("function toggleAds")]
+        self.assertIn("strip.hidden = true", body,
+                      "an empty strip must not leave a gap on the page")
+
+    def test_the_toggle_flips_the_box_and_its_own_label(self):
+        h = self.html()
+        start = h.index("function toggleAds")
+        body = h[start:start + 900]
+        self.assertIn("box.hidden = !open", body)
+        self.assertIn("aria-expanded", body)
+        self.assertIn("اطوِ الإعلان", body)
+
+
 class DoorbellForceTest(_BookCase):
     """An ad is the owner speaking, so the market's silence switch cannot mute
     it -- and a trade, which is the market talking, still obeys the switch."""

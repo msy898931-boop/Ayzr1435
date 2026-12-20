@@ -196,6 +196,23 @@
     white-space:pre-wrap; word-break:break-word; }
   .ad .adgo { display:inline-block; margin-top:7px; font-size:12px;
     color:var(--gold); font-weight:600; }
+  /* The thin bar: the owner's voice gets the top of the page, the trade keeps
+     the screen. One line, tappable, and the full ad opens right under it --
+     pushing the trade down only when the reader asked for it. */
+  .adstrip { margin-bottom:12px; }
+  .adstrip button {
+    display:flex; align-items:center; gap:10px; width:100%; text-align:right;
+    background:var(--card); border:1px solid var(--line); border-radius:12px;
+    padding:7px 10px; color:inherit; font-family:inherit; font-size:12.5px;
+    cursor:pointer; -webkit-tap-highlight-color:transparent;
+  }
+  .adstrip img { width:34px; height:34px; border-radius:8px; object-fit:cover;
+    flex:0 0 auto; background:var(--card2); }
+  .adstrip .t { flex:1 1 auto; min-width:0; color:var(--mut);
+    overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .adstrip .t b { color:var(--txt); font-weight:700; }
+  .adstrip .go { flex:0 0 auto; color:var(--gold); font-weight:700;
+    font-size:11.5px; }
 
   /* ---- advisor chat ---- */
   .chat { display:flex; flex-direction:column; gap:9px; min-height:180px;
@@ -290,14 +307,23 @@
 
   <!-- ============ 1. الرئيسية ============ -->
   <section class="tab on" id="t-home">
-    <div class="box" id="b-best">
-      <h2><span class="ico">🎯</span> أفضل صفقة الآن</h2>
-      <div class="empty"><span class="spin"></span>عم أقرأ السوق…</div>
+    <div class="adstrip" id="adStrip" hidden>
+      <button type="button" id="adStripBtn" aria-expanded="false"
+              aria-controls="b-ads" onclick="toggleAds()">
+        <img id="adStripImg" alt="" hidden>
+        <span class="t" id="adStripTxt"></span>
+        <span class="go" id="adStripGo">اعرض الإعلان ▾</span>
+      </button>
     </div>
 
     <div class="box" id="b-ads" hidden>
       <h2><span class="ico">📣</span> عروض وإعلانات</h2>
       <div id="adList" class="adlist"></div>
+    </div>
+
+    <div class="box" id="b-best">
+      <h2><span class="ico">🎯</span> أفضل صفقة الآن</h2>
+      <div class="empty"><span class="spin"></span>عم أقرأ السوق…</div>
     </div>
 
     <div class="box" id="b-zones">
@@ -908,7 +934,21 @@ async function loadAds(){
     const ads = (d && d.ads) || [];
     const box = document.getElementById("b-ads");
     const list = document.getElementById("adList");
-    if (!ads.length){ box.hidden = true; list.innerHTML = ""; return; }
+    const strip = document.getElementById("adStrip");
+    if (!ads.length){
+      box.hidden = true; list.innerHTML = ""; strip.hidden = true;
+      return;
+    }
+    // The strip carries the FIRST (newest) ad; the box holds them all.
+    const top = ads[0];
+    document.getElementById("adStripTxt").innerHTML =
+      '<b>📣</b> ' + esc(top.text);
+    const img = document.getElementById("adStripImg");
+    if (top.has_image){
+      img.src = "/ad-image/" + encodeURIComponent(top.id);
+      img.hidden = false;
+    } else { img.removeAttribute("src"); img.hidden = true; }
+    strip.hidden = false;
     list.innerHTML = ads.map(a => {
       const inner =
         (a.has_image
@@ -922,8 +962,18 @@ async function loadAds(){
           'rel="noopener noreferrer">' + inner + '</a>'
         : '<div class="ad">' + inner + '</div>';
     }).join("");
-    box.hidden = false;
   } catch(e) { /* no ads is the correct answer when the read fails */ }
+}
+
+/* Opening the ad is the reader's choice, so only a tap moves the trade down. */
+function toggleAds(){
+  const box = document.getElementById("b-ads");
+  const btn = document.getElementById("adStripBtn");
+  const go = document.getElementById("adStripGo");
+  const open = box.hidden;
+  box.hidden = !open;
+  btn.setAttribute("aria-expanded", open ? "true" : "false");
+  go.textContent = open ? "اطوِ الإعلان ▴" : "اعرض الإعلان ▾";
 }
 
 let MINE_POLL = null;
