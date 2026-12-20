@@ -706,10 +706,13 @@ window.addEventListener('appinstalled', () => {
   document.getElementById('install').hidden = true;
 });
 
-// iOS never fires the prompt event, so the button would stay hidden forever.
-// Show it anyway there -- its click explains the manual steps.
-if (!isStandalone() && /iPad|iPhone|iPod/.test(navigator.userAgent)) {
-  document.getElementById('install').hidden = false;
+// iOS never fires the prompt event, and a browser that withholds it must not
+// leave the button hidden: a hidden button is what sends the owner to the
+// browser menu, where the only offer is "add a shortcut". Show it regardless.
+if (!isStandalone()) {
+  setTimeout(() => {
+    if (!INSTALL_EVT) document.getElementById('install').hidden = false;
+  }, 1500);
 }
 
 /* ---------- trade notifications ----------

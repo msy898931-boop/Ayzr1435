@@ -129,8 +129,14 @@ window.addEventListener('appinstalled', () => {
   document.getElementById('install').hidden = true;
 });
 
-if (!isStandalone() && /iPad|iPhone|iPod/.test(navigator.userAgent)) {
-  document.getElementById('install').hidden = false;
+/* iOS never fires the prompt, and a browser that withholds it must not leave
+ * the button hidden: a hidden button is exactly what sends the owner to the
+ * browser menu, where the only thing on offer is "add a shortcut". Show the
+ * button anyway so a tap explains THIS device's real install steps. */
+if (!isStandalone()) {
+  setTimeout(() => {
+    if (!INSTALL_EVT) document.getElementById('install').hidden = false;
+  }, 1500);
 }
 </script>
 </body>

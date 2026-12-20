@@ -801,6 +801,38 @@ def toggle_gate(key: str) -> dict:
     return d
 
 
+def apply_panel_action(key: str) -> dict:
+    """THE one place a panel button changes state.
+
+    The Telegram panel and the web panel both call this, so a tap means the
+    same thing on either surface and neither can drift from the other. An
+    unknown key changes nothing -- a stale page cannot invent a switch.
+    """
+    key = str(key or "")
+    if key == "open_all":
+        apply_settings({k: True for k in GATE_KEYS})
+        save_settings(panel_state())
+    elif key == "close_all":
+        apply_settings({k: False for k in GATE_KEYS})
+        save_settings(panel_state())
+    else:
+        toggle_gate(key)
+    return panel_state()
+
+
+def panel_items() -> list[dict]:
+    """The panel as an ordered list of switches, labels and all.
+
+    Built from `GATE_LABELS`, so the web panel shows the owner the SAME Arabic
+    wording as the Telegram card -- one vocabulary, not two.
+    """
+    st = panel_state()
+    order = ["alerts", "confirm_only"] + list(GATE_KEYS) + [
+        "news_alerts", "news_prep", "news_result", "bounce_entry", "fast_basis"]
+    return [{"key": k, "label": GATE_LABELS[k], "on": bool(st[k])}
+            for k in order if k in _GATE_VAR]
+
+
 def is_owner(chat: str) -> bool:
     """The owner's own chat. `who` and the control panel are his alone."""
     return str(chat) in (SEED_CHATS[0], BACKUP_CHAT)
@@ -9058,14 +9090,7 @@ def handle(tg: Telegram, upd: dict, allow: set[str]) -> str | None:
             tg.answer(cid, "⛔ هالزر للمالك بس")
             return "settings"
         key = str(action)[4:]
-        if key == "open_all":
-            apply_settings({k: True for k in GATE_KEYS})
-            save_settings(panel_state())
-        elif key == "close_all":
-            apply_settings({k: False for k in GATE_KEYS})
-            save_settings(panel_state())
-        else:
-            toggle_gate(key)
+        apply_panel_action(key)
         if mid:
             tg.edit_text(chat, mid, card_settings(), settings_keyboard())
             return "settings"

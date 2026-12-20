@@ -59,13 +59,19 @@ PUBLIC_MANIFEST_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 COMPARE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "comparison.html")
 APP_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.html")
 GATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gate.html")
+PANEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "panel.html")
+PANEL_LOGIN_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "panel_login.html")
+PANEL_MANIFEST_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                   "panel.webmanifest")
 MANIFEST_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                              "manifest.webmanifest")
 SW_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sw.js")
 ICON_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons")
 # An allow-list, not a path join: a crafted name must never escape the folder.
 ICONS = {"icon-192.png", "icon-512.png", "icon-maskable-512.png",
-         "apple-touch-icon.png"}
+         "apple-touch-icon.png", "panel-192.png", "panel-512.png",
+         "panel-maskable-512.png", "panel-180.png"}
 
 # THE GATE. The owner wants his friends to read the desk from a phone, and one
 # shared password is what he chose. So the page is no longer public: without a
@@ -85,6 +91,17 @@ GATE_MAX_FAILS = 8       # per client, per window -- a shared password is guessa
 GATE_FAIL_WINDOW_S = 900
 _GATE_FAILS: dict = {}
 _GATE_FAILS_LOCK = threading.Lock()
+
+# THE OWNER'S PANEL KEY -- a SEPARATE credential from the gate password, and
+# that separation is the whole point: the gate password is shared with friends,
+# so a panel behind it would let any friend flip the owner's switches. The panel
+# is his alone, so it gets its own secret, its own cookie and its own throttle.
+# Unset means the panel is OFF -- a safe default, never "fall back to the gate".
+OWNER_KEY = os.environ.get("DESK_OWNER_KEY", "").strip()
+OWNER_SECRET = hashlib.sha256(
+    ("marketdesk-owner:" + OWNER_KEY).encode()).digest()
+OWNER_COOKIE = "desk_owner"
+_OWNER_FAILS: dict = {}
 
 # The live map: /map serves the page, /map.json serves the numbers. The numbers
 # come from bot.map_payload() -- the SAME functions the Telegram cards call --
@@ -131,6 +148,30 @@ def price_json() -> bytes:
     with _PRICE_LOCK:
         _PRICE_CACHE["at"], _PRICE_CACHE["body"] = now, body
     return body
+
+
+def panel_json() -> bytes:
+    """The owner's control panel, as the web page reads it.
+
+    Built from `desk.panel_items()` -- the SAME list and the SAME Arabic labels
+    the Telegram card uses -- so the two surfaces can never disagree about
+    which switch is on or what it is called. No cache: a switch the owner just
+    flipped must be the one he sees on the next read.
+    """
+    try:
+        items = desk.panel_items()
+    except Exception as exc:  # noqa: BLE001 - a dead read must not 500 the panel
+        print(f"panel items failed: {exc}", flush=True)
+        items = []
+    try:
+        open_n = len(desk.open_trades())
+    except Exception:  # noqa: BLE001
+        open_n = -1
+    return json.dumps({"items": items,
+                       "max_trades_day": desk.MAX_TRADES_DAY,
+                       "rest_minutes": desk.REST_MINUTES,
+                       "open_trades": open_n},
+                      ensure_ascii=False).encode()
 
 
 def map_json(force: bool = False) -> bytes:
@@ -282,6 +323,47 @@ def _gate_ok(value: str | None) -> bool:
     return hmac.compare_digest(tag, want)
 
 
+def _owner_token() -> str:
+    """The panel cookie: same signed-expiry shape, a DIFFERENT key."""
+    exp = str(int(time.time()) + GATE_DAYS * 86400)
+    tag = hmac.new(OWNER_SECRET, exp.encode(), hashlib.sha256).hexdigest()[:32]
+    return f"{exp}.{tag}"
+
+
+def _owner_ok(value: str | None) -> bool:
+    """True only for a panel cookie signed with the OWNER key.
+
+    A gate cookie must NOT satisfy this: the gate password is shared, so
+    accepting it here would hand every friend the owner's switches.
+    """
+    if not OWNER_KEY or not value or "." not in value:
+        return False
+    exp, _, tag = value.partition(".")
+    if not exp.isdigit() or int(exp) < time.time():
+        return False
+    want = hmac.new(OWNER_SECRET, exp.encode(), hashlib.sha256).hexdigest()[:32]
+    return hmac.compare_digest(tag, want)
+
+
+def _owner_throttled(ip: str) -> bool:
+    now = time.time()
+    with _GATE_FAILS_LOCK:
+        hits = [t for t in _OWNER_FAILS.get(ip, []) if now - t < GATE_FAIL_WINDOW_S]
+        _OWNER_FAILS[ip] = hits
+        return len(hits) >= GATE_MAX_FAILS
+
+
+def _owner_fail(ip: str) -> None:
+    with _GATE_FAILS_LOCK:
+        _OWNER_FAILS.setdefault(ip, []).append(time.time())
+        if len(_OWNER_FAILS) > 256:
+            now = time.time()
+            for k in [k for k, v in _OWNER_FAILS.items()
+                      if not v or now - v[-1] > GATE_FAIL_WINDOW_S]:
+                _OWNER_FAILS.pop(k, None)
+
+
+
 def _gate_throttled(ip: str) -> bool:
     """A shared password is worth brute-forcing; cap failures per client."""
     now = time.time()
@@ -329,6 +411,85 @@ class Health(BaseHTTPRequestHandler):
             if name == GATE_COOKIE:
                 return val
         return None
+
+    def _owner_cookie(self) -> str | None:
+        raw = self.headers.get("Cookie") or ""
+        for part in raw.split(";"):
+            name, _, val = part.strip().partition("=")
+            if name == OWNER_COOKIE:
+                return val
+        return None
+
+    def _panel_route(self, path: str) -> None:
+        """The owner's control panel: its own page, data and manifest.
+
+        Auth is the OWNER key, never the shared gate password. An unset
+        `DESK_OWNER_KEY` closes the panel entirely -- an absent secret must
+        never mean "open to whoever knows the friends' password".
+        """
+        if path == "/panel.webmanifest":
+            try:
+                with open(PANEL_MANIFEST_PATH, "rb") as fh:
+                    self._send_raw(200, "application/manifest+json; charset=utf-8",
+                                   fh.read())
+            except Exception as exc:  # noqa: BLE001
+                self._send(404, {"error": f"manifest missing: {exc}"})
+            return
+        if path == "/panel-login":
+            try:
+                with open(PANEL_LOGIN_PATH, "rb") as fh:
+                    self._send_raw(200, "text/html; charset=utf-8", fh.read())
+            except Exception as exc:  # noqa: BLE001
+                self._send(500, {"error": f"panel login missing: {exc}"})
+            return
+        if not OWNER_KEY:
+            self._send(503, {"error": "لوحة التحكم مطفّية — ما في مفتاح مضبوط"})
+            return
+        if not _owner_ok(self._owner_cookie()):
+            accept = self.headers.get("Accept") or ""
+            if "text/html" in accept and "application/json" not in accept:
+                self._send_raw(302, "text/html; charset=utf-8", b"",
+                               {"Location": "/panel-login"})
+                return
+            self._send(401, {"error": "login required"})
+            return
+        if path == "/panel.json":
+            self._send_raw(200, "application/json; charset=utf-8", panel_json())
+            return
+        try:
+            with open(PANEL_PATH, "rb") as fh:
+                self._send_raw(200, "text/html; charset=utf-8", fh.read())
+        except Exception as exc:  # noqa: BLE001
+            self._send(500, {"error": f"panel page missing: {exc}"})
+
+    def _post_panel(self) -> None:
+        """Flip one switch, or the whole filter set, and return the new panel.
+
+        The change itself goes through `desk.apply_panel_action`, the same
+        function the Telegram card calls -- so a tap on the page and a tap in
+        the chat are literally the same operation, not two that must agree.
+        """
+        if not OWNER_KEY:
+            self._send(503, {"error": "لوحة التحكم مطفّية — ما في مفتاح مضبوط"})
+            return
+        if not _owner_ok(self._owner_cookie()):
+            self._send(401, {"error": "login required"})
+            return
+        body = self._json_body()
+        if body is None:
+            self._send(400, {"error": "طلب غير صالح"})
+            return
+        key = str(body.get("key") or "")
+        if not key:
+            self._send(400, {"error": "طلب صالح بس بلا مفتاح"})
+            return
+        try:
+            desk.apply_panel_action(key)
+        except Exception as exc:  # noqa: BLE001 - a bad key must not 500 the panel
+            print(f"panel action failed ({key}): {exc}", flush=True)
+            self._send(400, {"error": "ما زبط التغيير"})
+            return
+        self._send_raw(200, "application/json; charset=utf-8", panel_json())
 
     def _client(self) -> str:
         # Render terminates TLS and forwards the real address here.
@@ -429,8 +590,42 @@ class Health(BaseHTTPRequestHandler):
         n = webpush.add_sub(sub)
         self._send(200, {"ok": True, "devices": n})
 
+    def _post_panel_or_login(self, path: str) -> None:
+        """`/panel-login` mints the owner cookie; `/panel.json` flips a switch."""
+        if path == "/panel.json":
+            self._post_panel()
+            return
+        if not OWNER_KEY:
+            self._send(503, {"error": "لوحة التحكم مطفّية — ما في مفتاح مضبوط"})
+            return
+        ip = self._client()
+        if _owner_throttled(ip):
+            self._send(429, {"error": "محاولات كتير — استنى شوي"})
+            return
+        body = self._json_body()
+        if body is None:
+            self._send(400, {"error": "طلب غير صالح"})
+            return
+        given = str(body.get("key") or "")
+        if not hmac.compare_digest(given, OWNER_KEY):
+            _owner_fail(ip)
+            self._send(401, {"error": "المفتاح غلط"})
+            return
+        with _GATE_FAILS_LOCK:
+            _OWNER_FAILS.pop(ip, None)
+        proto = (self.headers.get("X-Forwarded-Proto") or "http").lower()
+        secure = "; Secure" if proto == "https" else ""
+        cookie = (f"{OWNER_COOKIE}={_owner_token()}; Path=/; "
+                  f"Max-Age={GATE_DAYS * 86400}; HttpOnly; SameSite=Lax{secure}")
+        self._send_raw(200, "application/json; charset=utf-8",
+                       json.dumps({"ok": True}).encode(),
+                       {"Set-Cookie": cookie})
+
     def do_POST(self) -> None:  # noqa: N802 - http.server API
         path = self.path.split("?")[0].rstrip("/") or "/"
+        if path in ("/panel.json", "/panel-login"):
+            self._post_panel_or_login(path)
+            return
         if path in ("/ask", "/reserve", "/subscribe"):
             # Both are behind the SAME gate as the pages that call them: a
             # stranger with the URL must not be able to spend the advisor budget
@@ -488,6 +683,13 @@ class Health(BaseHTTPRequestHandler):
                     self._send_raw(200, "text/html; charset=utf-8", fh.read())
             except Exception as exc:  # noqa: BLE001
                 self._send(500, {"error": f"login page missing: {exc}"})
+            return
+        # THE OWNER'S PANEL, checked BEFORE the gate and never through it: the
+        # gate password is shared with friends, so a panel behind it would hand
+        # them the switches. These routes answer only to the owner cookie.
+        if path in ("/panel", "/panel.json", "/panel.webmanifest",
+                    "/panel-login"):
+            self._panel_route(path)
             return
         if not self._allowed(path) and not _gate_ok(self._cookie()):
             self._deny()

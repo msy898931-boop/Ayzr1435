@@ -23,6 +23,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 import app
 
 PASSWORD = "test-pass-123"
+OWNER_KEY = "test-owner-key-456"
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -45,9 +46,14 @@ class _Base(unittest.TestCase):
     def setUp(self) -> None:
         self._old_pw = app.GATE_PASSWORD
         self._old_secret = app.GATE_SECRET
+        self._old_key = app.OWNER_KEY
+        self._old_osecret = app.OWNER_SECRET
         app.GATE_PASSWORD = PASSWORD
         app.GATE_SECRET = app.hashlib.sha256(b"test-secret").digest()
+        app.OWNER_KEY = OWNER_KEY
+        app.OWNER_SECRET = app.hashlib.sha256(b"test-owner").digest()
         app._GATE_FAILS.clear()
+        app._OWNER_FAILS.clear()
         self.srv, self.base = _serve()
 
     def tearDown(self) -> None:
@@ -55,7 +61,10 @@ class _Base(unittest.TestCase):
         self.srv.server_close()
         app.GATE_PASSWORD = self._old_pw
         app.GATE_SECRET = self._old_secret
+        app.OWNER_KEY = self._old_key
+        app.OWNER_SECRET = self._old_osecret
         app._GATE_FAILS.clear()
+        app._OWNER_FAILS.clear()
 
     def get(self, path: str, cookie: str | None = None,
             accept: str = "application/json") -> tuple[int, dict, bytes]:
@@ -752,6 +761,221 @@ class PushTest(_Base):
         self.assertIn("addEventListener('push'", js)
         self.assertIn("/notify.json", js)
         self.assertIn("addEventListener('notificationclick'", js)
+
+
+class PanelTest(_Base):
+    """The owner's web control panel.
+
+    The property that matters is not "the page renders" -- it is that the panel
+    is behind the OWNER key and NOT behind the shared gate password. A friend
+    who knows the gate password must reach the market and never the switches.
+    """
+
+    def owner_login(self, key: str = OWNER_KEY) -> tuple[int, str]:
+        req = urllib.request.Request(
+            self.base + "/panel-login",
+            data=json.dumps({"key": key}).encode(),
+            headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, r.headers.get("Set-Cookie") or ""
+        except urllib.error.HTTPError as e:
+            return e.code, e.headers.get("Set-Cookie") or ""
+
+    def post_panel(self, body: dict, cookie: str | None = None) -> tuple[int, bytes]:
+        req = urllib.request.Request(
+            self.base + "/panel.json",
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"}, method="POST")
+        if cookie:
+            req.add_header("Cookie", cookie)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+
+    def test_the_panel_needs_its_own_cookie_not_the_gate_one(self):
+        """The whole point of the split: a friend's gate cookie is not enough."""
+        _, gate_cookie = self.login()
+        code, _, _ = self.get("/panel.json", cookie=gate_cookie.split(";")[0])
+        self.assertEqual(code, 401,
+                         "the shared gate cookie opened the owner's panel")
+
+    def test_the_panel_key_opens_the_panel(self):
+        code, cookie = self.owner_login()
+        self.assertEqual(code, 200)
+        self.assertIn("desk_owner=", cookie)
+        code, _, body = self.get("/panel.json", cookie=cookie.split(";")[0])
+        self.assertEqual(code, 200)
+        self.assertIn("items", json.loads(body))
+
+    def test_the_gate_password_is_not_the_panel_key(self):
+        """Trying the friends' password at the panel door must fail."""
+        code, cookie = self.owner_login(PASSWORD)
+        self.assertEqual(code, 401)
+        self.assertNotIn("desk_owner=", cookie)
+
+    def test_the_panel_key_is_not_the_gate_password(self):
+        """And the reverse: the owner key must not open the market."""
+        _, cookie = self.owner_login()
+        code, _, _ = self.get("/map.json", cookie=cookie.split(";")[0])
+        self.assertEqual(code, 401)
+
+    def test_an_unset_owner_key_closes_the_panel_entirely(self):
+        """An absent secret must mean CLOSED, never 'fall back to the gate'."""
+        app.OWNER_KEY = ""
+        app.OWNER_SECRET = app.hashlib.sha256(b"marketdesk-owner:").digest()
+        code, _, _ = self.get("/panel.json")
+        self.assertEqual(code, 503)
+        code, _ = self.owner_login("")
+        self.assertEqual(code, 503)
+
+    def test_the_panel_page_redirects_a_browser_to_its_own_login(self):
+        code, headers, _ = self.get("/panel", accept="text/html")
+        self.assertEqual(code, 302)
+        self.assertEqual(headers.get("Location"), "/panel-login")
+
+    def test_the_panel_login_page_is_reachable_without_a_cookie(self):
+        code, _, body = self.get("/panel-login", accept="text/html")
+        self.assertEqual(code, 200)
+        self.assertIn("لوحة التحكم".encode(), body)
+
+    def test_flipping_a_switch_through_the_page_moves_the_bot(self):
+        """The page and the Telegram card must be the SAME operation."""
+        import bot
+        saved = bot.ALERTS_ON
+        try:
+            bot.apply_settings({"alerts": False})
+            bot.save_settings(bot.panel_state())
+            self.assertTrue(bot.alerts_are_off())
+            _, cookie = self.owner_login()
+            code, body = self.post_panel({"key": "alerts"},
+                                         cookie.split(";")[0])
+            self.assertEqual(code, 200)
+            items = {i["key"]: i["on"] for i in json.loads(body)["items"]}
+            self.assertTrue(items["alerts"])
+            self.assertFalse(bot.alerts_are_off(),
+                             "the page said on but the bot stayed muted")
+        finally:
+            bot.ALERTS_ON = saved
+            bot.save_settings(bot.panel_state())
+
+    def test_a_flip_without_the_owner_cookie_is_refused(self):
+        import bot
+        before = bot.alerts_are_off()
+        code, _ = self.post_panel({"key": "alerts"})
+        self.assertEqual(code, 401)
+        self.assertEqual(bot.alerts_are_off(), before)
+
+    def test_an_unknown_switch_changes_nothing(self):
+        """A stale page cannot invent a switch, and it still gets the truth back."""
+        import bot
+        before = bot.panel_state()
+        _, cookie = self.owner_login()
+        code, body = self.post_panel({"key": "not_a_real_switch"},
+                                     cookie.split(";")[0])
+        self.assertEqual(code, 200)
+        after = bot.panel_state()
+        self.assertEqual(before, after)
+        returned = {i["key"]: i["on"] for i in json.loads(body)["items"]}
+        self.assertEqual(returned, {k: bool(v) for k, v in before.items()
+                                    if k in returned},
+                         "the panel returned a state it did not have")
+
+    def test_bulk_buttons_move_only_the_entry_filters(self):
+        """`open_all`/`close_all` mean the filters -- never the alerts."""
+        import bot
+        saved = {k: bot.panel_state()[k] for k in bot.GATE_KEYS}
+        saved_alerts = bot.ALERTS_ON
+        try:
+            bot.apply_settings({"alerts": False})
+            bot.save_settings(bot.panel_state())
+            _, cookie = self.owner_login()
+            code, _ = self.post_panel({"key": "open_all"}, cookie.split(";")[0])
+            self.assertEqual(code, 200)
+            st = bot.panel_state()
+            for k in bot.GATE_KEYS:
+                self.assertTrue(st[k], f"open_all left {k} closed")
+            self.assertTrue(bot.alerts_are_off(),
+                            "open_all turned the alerts back on")
+        finally:
+            bot.apply_settings(saved)
+            bot.ALERTS_ON = saved_alerts
+            bot.save_settings(bot.panel_state())
+
+    def test_the_panel_and_telegram_share_one_switch_list(self):
+        """Both surfaces read `panel_items()`, so neither can invent a switch."""
+        import bot
+        _, cookie = self.owner_login()
+        _, _, body = self.get("/panel.json", cookie=cookie.split(";")[0])
+        page = [i["key"] for i in json.loads(body)["items"]]
+        self.assertEqual(page, [i["key"] for i in bot.panel_items()])
+
+    def test_the_panel_manifest_installs_a_second_distinct_app(self):
+        """A panel icon must open the PANEL, not the market app.
+
+        Same id/start_url as /app would make Android treat them as one app and
+        'install' would just add a shortcut to the wrong screen.
+        """
+        code, headers, body = self.get("/panel.webmanifest")
+        self.assertEqual(code, 200)
+        self.assertIn("manifest", headers.get("Content-Type", ""))
+        data = json.loads(body)
+        self.assertEqual(data["start_url"], "/panel")
+        self.assertEqual(data["id"], "/panel")
+        self.assertEqual(data["display"], "standalone")
+        self.assertEqual(data["dir"], "rtl")
+        _, _, app_body = self.get("/manifest.webmanifest")
+        app_data = json.loads(app_body)
+        self.assertNotEqual(data["id"], app_data["id"],
+                            "the panel reuses the market app's id")
+        self.assertNotEqual(
+            {i["src"] for i in data["icons"]},
+            {i["src"] for i in app_data["icons"]},
+            "the panel reuses the market app's icons -- two identical icons "
+            "on the home screen are indistinguishable")
+
+    def test_every_panel_icon_is_a_real_png(self):
+        _, _, body = self.get("/panel.webmanifest")
+        for icon in json.loads(body)["icons"]:
+            code, headers, raw = self.get(icon["src"])
+            self.assertEqual(code, 200, icon["src"])
+            self.assertEqual(headers.get("Content-Type"), "image/png")
+            self.assertTrue(raw.startswith(b"\x89PNG\r\n\x1a\n"), icon["src"])
+            width = int.from_bytes(raw[16:20], "big")
+            height = int.from_bytes(raw[20:24], "big")
+            self.assertEqual(f"{width}x{height}", icon["sizes"], icon["src"])
+
+    def test_a_forged_owner_cookie_is_refused(self):
+        forged = f"{int(time.time()) + 9999}.{'0' * 32}"
+        code, _, _ = self.get("/panel.json", cookie=f"desk_owner={forged}")
+        self.assertEqual(code, 401)
+
+    def test_a_gate_signed_cookie_does_not_pass_as_an_owner_cookie(self):
+        """A cookie the server signed -- but with the GATE key -- must fail."""
+        exp = str(int(time.time()) + 9999)
+        tag = app.hmac.new(app.GATE_SECRET, exp.encode(),
+                           app.hashlib.sha256).hexdigest()[:32]
+        code, _, _ = self.get("/panel.json", cookie=f"desk_owner={exp}.{tag}")
+        self.assertEqual(code, 401)
+
+    def test_repeated_wrong_panel_keys_are_throttled(self):
+        for _ in range(app.GATE_MAX_FAILS):
+            self.owner_login("wrong")
+        code, _ = self.owner_login(OWNER_KEY)
+        self.assertEqual(code, 429)
+
+    def test_the_panel_page_carries_its_install_parts(self):
+        _, cookie = self.owner_login()
+        code, _, body = self.get("/panel", cookie=cookie.split(";")[0],
+                                 accept="text/html")
+        self.assertEqual(code, 200)
+        text = body.decode("utf-8")
+        self.assertIn('rel="manifest"', text)
+        self.assertIn("/panel.webmanifest", text)
+        self.assertIn("serviceWorker.register", text)
+        self.assertIn('id="install"', text)
 
 
 if __name__ == "__main__":

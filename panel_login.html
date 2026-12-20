@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0f14">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="AYZR تحكم">
+<title>AYZR — دخول اللوحة</title>
+<link rel="manifest" href="/panel.webmanifest">
+<link rel="apple-touch-icon" href="/icons/panel-180.png">
+<link rel="icon" type="image/png" sizes="192x192" href="/icons/panel-192.png">
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin:0; min-height:100vh; display:flex; align-items:center;
+    justify-content:center; padding:20px; line-height:1.6;
+    font-family:system-ui,"Segoe UI",Tahoma,sans-serif;
+    background:#0b0f14; color:#e6edf3;
+  }
+  .box {
+    width:100%; max-width:380px; background:#161b22;
+    border:1px solid #30363d; border-radius:16px; padding:28px 24px;
+  }
+  .logo { text-align:center; font-size:30px; font-weight:800; letter-spacing:2px;
+          color:#e3b341; margin-bottom:6px; }
+  h1 { font-size:18px; text-align:center; margin:0 0 4px; }
+  .sub { text-align:center; color:#8b949e; font-size:12.5px; margin:0 0 22px; }
+  label { display:block; font-size:13px; color:#8b949e; margin-bottom:7px; }
+  input {
+    width:100%; padding:13px 14px; font-size:16px; border-radius:10px;
+    border:1px solid #30363d; background:#0d1117; color:#e6edf3;
+    font-family:inherit; outline:none;
+  }
+  input:focus { border-color:#e3b341; }
+  button {
+    width:100%; margin-top:15px; padding:14px; font-size:16px; font-weight:700;
+    border-radius:10px; border:0; background:#e3b341; color:#0b0f14;
+    font-family:inherit; cursor:pointer;
+  }
+  button:disabled { opacity:.6; }
+  .err { color:#f85149; font-size:13px; margin-top:11px; text-align:center;
+         display:none; }
+  .err.on { display:block; }
+  .note { color:#8b949e; font-size:11.5px; text-align:center; margin-top:18px; }
+  .install {
+    width:100%; margin-top:11px; padding:12px; font-size:13px; font-weight:600;
+    border-radius:10px; border:1px solid #30363d; background:#0d1117;
+    color:#e6edf3; font-family:inherit; cursor:pointer;
+  }
+</style>
+</head>
+<body>
+<div class="box">
+  <div class="logo">AYZR</div>
+  <h1>لوحة التحكم</h1>
+  <p class="sub">للمالك وحده — مفتاح خاص، مش كلمة سر التطبيق</p>
+  <form id="f">
+    <label for="pw">المفتاح</label>
+    <input id="pw" type="password" autocomplete="current-password" required>
+    <button id="go" type="submit">دخول</button>
+    <div class="err" id="err"></div>
+  </form>
+  <button class="install" id="install" type="button" hidden>
+    ⬇️ نزّل اللوحة كتطبيق عالموبايل
+  </button>
+  <p class="note">هاللوحة ما بتنفتح بكلمة سر التطبيق — إلها مفتاح مستقل.</p>
+</div>
+<script>
+'use strict';
+const f = document.getElementById('f');
+const pw = document.getElementById('pw');
+const go = document.getElementById('go');
+const err = document.getElementById('err');
+
+f.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  err.classList.remove('on');
+  go.disabled = true;
+  go.textContent = '...';
+  try {
+    const r = await fetch('/panel-login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: pw.value })
+    });
+    if (r.ok) { location.replace('/panel'); return; }
+    const d = await r.json().catch(() => ({}));
+    err.textContent = d.error || 'المفتاح غلط';
+    err.classList.add('on');
+    pw.select();
+  } catch (_) {
+    err.textContent = 'ما قدرنا نوصل للسيرفر — جرّب كمان مرة';
+    err.classList.add('on');
+  }
+  go.disabled = false;
+  go.textContent = 'دخول';
+});
+
+/* The panel is its own app: same install rules as the market app, its own
+ * icon and start_url, so the home screen shows TWO icons that open two
+ * different things rather than one shortcut to the market. */
+let INSTALL_EVT = null;
+const isStandalone = () =>
+  matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () =>
+    navigator.serviceWorker.register('/sw.js').catch(() => {}));
+}
+
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  INSTALL_EVT = e;
+  if (!isStandalone()) document.getElementById('install').hidden = false;
+});
+
+document.getElementById('install').addEventListener('click', async () => {
+  const btn = document.getElementById('install');
+  if (INSTALL_EVT) {
+    INSTALL_EVT.prompt();
+    const { outcome } = await INSTALL_EVT.userChoice;
+    if (outcome === 'accepted') btn.hidden = true;
+    INSTALL_EVT = null;
+    return;
+  }
+  const ios = /iPad|iPhone|iPod/.test(navigator.userAgent);
+  alert(ios
+    ? 'على الآيفون: اضغط زر المشاركة ⬆️ تحت، وبعدها «إضافة إلى الشاشة الرئيسية».'
+    : 'من قائمة المتصفح ⋮ اختار «تثبيت التطبيق» أو «إضافة إلى الشاشة الرئيسية».');
+});
+
+window.addEventListener('appinstalled', () => {
+  document.getElementById('install').hidden = true;
+});
+
+if (!isStandalone() && /iPad|iPhone|iPod/.test(navigator.userAgent)) {
+  document.getElementById('install').hidden = false;
+}
+</script>
+</body>
+</html>

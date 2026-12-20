@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>AYZR — لوحة التحكم</title>
+<meta name="theme-color" content="#0b0f14">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="AYZR تحكم">
+<link rel="manifest" href="/panel.webmanifest">
+<link rel="icon" type="image/png" sizes="192x192" href="/icons/panel-192.png">
+<link rel="apple-touch-icon" href="/icons/panel-180.png">
+<style>
+  :root {
+    color-scheme: dark;
+    --bg:#0b0f14; --card:#161b22; --card2:#12171e; --line:#30363d;
+    --txt:#e6edf3; --mut:#8b949e; --gold:#e3b341;
+    --on:#3fb950; --off:#f85149;
+  }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { margin:0; padding:0; }
+  body {
+    background:var(--bg); color:var(--txt); min-height:100vh;
+    font-family:system-ui,"Segoe UI",Tahoma,sans-serif; line-height:1.55;
+    padding:14px 12px calc(20px + env(safe-area-inset-bottom));
+  }
+  header { text-align:center; margin:6px 0 16px; }
+  .logo { font-size:26px; font-weight:800; letter-spacing:2px; color:var(--gold); }
+  .sub { font-size:12px; color:var(--mut); margin-top:3px; }
+  .live {
+    display:inline-flex; align-items:center; gap:6px; margin-top:9px;
+    font-size:11px; color:var(--mut); background:var(--card2);
+    border:1px solid var(--line); border-radius:999px; padding:4px 11px;
+  }
+  .dot { width:7px; height:7px; border-radius:50%; background:var(--on); }
+  .dot.stale { background:var(--off); }
+  h2 {
+    font-size:13px; color:var(--mut); font-weight:600; margin:18px 2px 8px;
+    letter-spacing:.3px;
+  }
+  .row {
+    display:flex; align-items:center; gap:11px; background:var(--card);
+    border:1px solid var(--line); border-radius:13px; padding:13px 14px;
+    margin-bottom:8px; cursor:pointer; user-select:none;
+    transition:border-color .15s, background .15s;
+  }
+  .row:active { background:var(--card2); }
+  .row.pending { opacity:.55; }
+  .row .lab { flex:1; font-size:14px; }
+  .row .st { font-size:11px; color:var(--mut); }
+  .sw {
+    width:46px; height:27px; border-radius:999px; background:#2b3139;
+    border:1px solid var(--line); position:relative; flex:0 0 auto;
+    transition:background .18s;
+  }
+  .sw::after {
+    content:''; position:absolute; top:2px; right:2px; width:21px; height:21px;
+    border-radius:50%; background:#8b949e; transition:transform .18s, background .18s;
+  }
+  .row.on .sw { background:rgba(63,185,80,.22); border-color:var(--on); }
+  .row.on .sw::after { transform:translateX(-19px); background:var(--on); }
+  .row.on .st { color:var(--on); }
+  .bulk { display:flex; gap:9px; margin:10px 0 4px; }
+  .bulk button {
+    flex:1; padding:12px; font-size:13px; font-weight:600; border-radius:11px;
+    border:1px solid var(--line); background:var(--card); color:var(--txt);
+    font-family:inherit; cursor:pointer;
+  }
+  .bulk button:active { background:var(--card2); }
+  .meta {
+    background:var(--card); border:1px solid var(--line); border-radius:13px;
+    padding:13px 15px; font-size:13px; margin-top:8px;
+  }
+  .meta div { display:flex; justify-content:space-between; padding:3px 0; }
+  .meta span:first-child { color:var(--mut); }
+  .err {
+    background:rgba(248,81,73,.12); border:1px solid var(--off);
+    color:#ffb3ae; border-radius:11px; padding:11px 13px; font-size:13px;
+    margin-bottom:11px; display:none;
+  }
+  .err.on { display:block; }
+  .install {
+    width:100%; margin-top:10px; padding:12px; font-size:13px; font-weight:600;
+    border-radius:11px; border:1px solid var(--line); background:var(--card);
+    color:var(--txt); font-family:inherit; cursor:pointer;
+  }
+  .install:active { background:var(--card2); }
+  footer { text-align:center; color:var(--mut); font-size:11px; margin-top:22px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">AYZR</div>
+  <div class="sub">لوحة التحكم — للمالك وحده</div>
+  <div class="live"><span class="dot" id="dot"></span><span id="live">جاري التحميل…</span></div>
+</header>
+
+<div class="err" id="err"></div>
+<div id="switches"></div>
+
+<div class="bulk">
+  <button id="openAll">افتح كل الفلاتر</button>
+  <button id="closeAll">اقفل كل الفلاتر</button>
+</div>
+
+<button class="install" id="install" type="button" hidden>
+  ⬇️ نزّل اللوحة كتطبيق عالموبايل
+</button>
+
+<h2>الحدود</h2>
+<div class="meta">
+  <div><span>حد الصفقات</span><span id="cap">—</span></div>
+  <div><span>الراحة بعد الصفقة</span><span id="rest">—</span></div>
+  <div><span>الصفقات المفتوحة</span><span id="openTrades">—</span></div>
+</div>
+
+<footer>كل مفتاح بينقلب فوراً — بلا إعادة نشر</footer>
+
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+let BUSY = false;
+
+function showErr(msg) {
+  const e = $('err');
+  e.textContent = msg;
+  e.classList.add('on');
+  setTimeout(() => e.classList.remove('on'), 4000);
+}
+
+function paint(data) {
+  const box = $('switches');
+  box.innerHTML = '';
+  const groups = [
+    { title: 'المفاتيح الرئيسية', keys: ['alerts', 'confirm_only'] },
+    { title: 'فلاتر الدخول', keys: ['entry_basis', 'nochase', 'filters',
+                                   'trend_filter', 'bounce_entry', 'fast_basis'] },
+    { title: 'الأخبار', keys: ['news_alerts', 'news_prep', 'news_result'] }
+  ];
+  const byKey = {};
+  (data.items || []).forEach((it) => { byKey[it.key] = it; });
+
+  groups.forEach((g) => {
+    const present = g.keys.filter((k) => byKey[k]);
+    if (!present.length) return;
+    const h = document.createElement('h2');
+    h.textContent = g.title;
+    box.appendChild(h);
+    present.forEach((k) => {
+      const it = byKey[k];
+      const row = document.createElement('div');
+      row.className = 'row' + (it.on ? ' on' : '');
+      row.dataset.key = k;
+      row.innerHTML = '<div class="lab"></div>' +
+                      '<div class="st">' + (it.on ? 'مشغّل' : 'مطفّي') + '</div>' +
+                      '<div class="sw"></div>';
+      row.querySelector('.lab').textContent = it.label;
+      row.addEventListener('click', () => flip(k, row));
+      box.appendChild(row);
+    });
+  });
+
+  $('cap').textContent = data.max_trades_day === 0
+    ? 'بلا حد' : data.max_trades_day + ' باليوم';
+  $('rest').textContent = data.rest_minutes === 0
+    ? 'بلا راحة' : data.rest_minutes + ' دقيقة';
+  $('openTrades').textContent = data.open_trades;
+  const d = $('dot');
+  d.classList.remove('stale');
+  $('live').textContent = 'متصل — ' + new Date().toLocaleTimeString('ar-EG',
+    { hour: '2-digit', minute: '2-digit' });
+}
+
+async function post(body) {
+  const r = await fetch('/panel.json', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  if (r.status === 401) { location.replace('/panel-login'); throw new Error('401'); }
+  if (!r.ok) throw new Error('http ' + r.status);
+  return r.json();
+}
+
+async function flip(key, row) {
+  if (BUSY) return;
+  BUSY = true;
+  row.classList.add('pending');
+  try {
+    paint(await post({ key }));
+  } catch (e) {
+    if (e.message !== '401') showErr('ما زبط التغيير — جرّب كمان مرة');
+    row.classList.remove('pending');
+  } finally {
+    BUSY = false;
+  }
+}
+
+async function bulk(key) {
+  if (BUSY) return;
+  BUSY = true;
+  try { paint(await post({ key })); }
+  catch (e) { if (e.message !== '401') showErr('ما زبط — جرّب كمان مرة'); }
+  finally { BUSY = false; }
+}
+
+async function load() {
+  try {
+    const r = await fetch('/panel.json', { headers: { 'Accept': 'application/json' } });
+    if (r.status === 401) { location.replace('/panel-login'); return; }
+    paint(await r.json());
+  } catch (_) {
+    $('dot').classList.add('stale');
+    $('live').textContent = 'ما في اتصال';
+  }
+}
+
+$('openAll').addEventListener('click', () => bulk('open_all'));
+$('closeAll').addEventListener('click', () => bulk('close_all'));
+
+/* ---------- install to the home screen ----------
+ * The button must NEVER stay hidden just because the browser did not offer a
+ * prompt: that is the difference between "no install button" and a home-screen
+ * shortcut the owner was told to add by hand. Android offers
+ * `beforeinstallprompt`; iOS has no such API at all, so there the button shows
+ * the Share > Add to Home Screen steps instead of nothing.
+ */
+let INSTALL_EVT = null;
+const isStandalone = () =>
+  matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent);
+
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  INSTALL_EVT = e;
+  if (!isStandalone()) $('install').hidden = false;
+});
+
+$('install').addEventListener('click', async () => {
+  const btn = $('install');
+  if (INSTALL_EVT) {
+    INSTALL_EVT.prompt();
+    const { outcome } = await INSTALL_EVT.userChoice;
+    if (outcome === 'accepted') btn.hidden = true;
+    INSTALL_EVT = null;
+    return;
+  }
+  alert(isIOS
+    ? 'على الآيفون: اضغط زر المشاركة ⬆️ تحت، وبعدها «إضافة إلى الشاشة الرئيسية».'
+    : 'من قائمة المتصفح ⋮ اختار «تثبيت التطبيق» أو «إضافة إلى الشاشة الرئيسية».');
+});
+
+window.addEventListener('appinstalled', () => { $('install').hidden = true; });
+
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () =>
+    navigator.serviceWorker.register('/sw.js').catch(() => {}));
+}
+
+load();
+setInterval(load, 20000);
+
+/* iOS never fires the prompt, and a browser that withholds it must not hide
+ * the button: after a moment, show the guidance instead of a dead end. */
+if (!isStandalone()) {
+  setTimeout(() => { if (!INSTALL_EVT) $('install').hidden = false; }, 1500);
+}
+
+</script>
+</body>
+</html>
