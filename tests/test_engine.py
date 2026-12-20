@@ -1776,6 +1776,112 @@ class EconomicCalendarTest(unittest.TestCase):
         self.assertNotIn("news_prep", bot.GATE_KEYS)
 
 
+class ReadMarketTest(unittest.TestCase):
+    """read_market reads the quote and six frames CONCURRENTLY. That is a
+    latency change on the money path, so what it must never change is a single
+    number: every test here compares the fast read against the serial one."""
+
+    def test_the_concurrent_read_equals_the_serial_read(self):
+        closes = {"1d": [4000.0 + i for i in range(40)],
+                  "4h": [4050.0 - i for i in range(40)],
+                  "1h": [4100.0] * 40,
+                  "30m": [4100.0 + i * 0.5 for i in range(40)],
+                  "15m": [4080.0 + i * 0.25 for i in range(40)],
+                  "5m": [4090.0 - i * 0.1 for i in range(40)]}
+        with FakeFeed(mid=4100.0, closes=closes):
+            got = bot.read_market()
+            # The serial version, written out the way the old loop did it.
+            q = bot.quote()
+            live = float(q.get("mid") or q.get("last") or 0)
+            want_trends, want_atrs, want_rsis, want_gap = {}, {}, {}, {}
+            for tf in bot.FRAMES:
+                b = bot.bars(tf, 300)
+                c = [x["close"] for x in b]
+                want_trends[tf] = bot.frame_trend(b)
+                want_atrs[tf] = bot.atr(b)
+                want_rsis[tf] = bot.rsi(c)
+                e20, e50 = bot.ema(c, 20), bot.ema(c, 50)
+                a = want_atrs[tf]
+                want_gap[tf] = (min(abs(live - e20), abs(live - e50)) / a
+                                if a and e20 is not None and e50 is not None
+                                else None)
+        self.assertEqual(got["live"], live)
+        self.assertEqual(got["trends"], want_trends)
+        self.assertEqual(got["atrs"], want_atrs)
+        self.assertEqual(got["rsis"], want_rsis)
+        self.assertEqual(got["gap"], want_gap)
+
+    def test_each_frame_keeps_its_own_column(self):
+        # Distinct series per frame: a pool that lost the frame->result mapping
+        # would hand the 1d trend to the 5m slot and this is what would catch it.
+        closes = {"1d": [4000.0 + i * 3 for i in range(60)],
+                  "4h": [4000.0 + i * 2 for i in range(60)],
+                  "1h": [4000.0 + i for i in range(60)],
+                  "30m": [4000.0] * 60,
+                  "15m": [4000.0 - i for i in range(60)],
+                  "5m": [4000.0 - i * 2 for i in range(60)]}
+        with FakeFeed(mid=4000.0, closes=closes):
+            got = bot.read_market()
+        self.assertEqual(got["trends"]["1d"], 1)
+        self.assertEqual(got["trends"]["4h"], 1)
+        self.assertEqual(got["trends"]["30m"], 0)
+        self.assertEqual(got["trends"]["15m"], -1)
+        self.assertEqual(got["trends"]["5m"], -1)
+
+    def test_a_dead_frame_degrades_only_itself(self):
+        # The try/except lives inside the worker now, so a raise in one frame
+        # must not take the pool -- or the other five frames -- down with it.
+        good = [_bar(_iso(i), 4100.0 + i, 4102.0 + i, 4099.0 + i, 4100.0 + i)
+                for i in range(40)]
+        saved = bot.bars
+
+        def flaky(tf, limit=300):
+            if tf == "15m":
+                raise RuntimeError("frame down")
+            return good
+
+        bot.bars = flaky
+        try:
+            got = bot.read_market()
+        finally:
+            bot.bars = saved
+        self.assertEqual(got["trends"]["15m"], 0)
+        self.assertIsNone(got["atrs"]["15m"])
+        self.assertIsNone(got["rsis"]["15m"])
+        self.assertIsNone(got["gap"]["15m"])
+        for tf in ("1d", "4h", "1h", "30m", "5m"):
+            self.assertIsNotNone(got["atrs"][tf], tf)
+
+    def test_the_reads_actually_overlap(self):
+        # The point of the change: the seven reads are in flight together. A
+        # concurrency probe is used rather than a stopwatch, so the assertion
+        # cannot go flaky on a loaded machine.
+        live_now = {"n": 0, "peak": 0}
+        lock = threading.Lock()
+
+        def probe(fn):
+            def inner(*a, **k):
+                with lock:
+                    live_now["n"] += 1
+                    live_now["peak"] = max(live_now["peak"], live_now["n"])
+                time.sleep(0.02)     # hold the slot so overlap is observable
+                try:
+                    return fn(*a, **k)
+                finally:
+                    with lock:
+                        live_now["n"] -= 1
+            return inner
+
+        with FakeFeed(mid=4100.0):
+            saved_q, saved_b = bot.quote, bot.bars
+            bot.quote, bot.bars = probe(bot.quote), probe(bot.bars)
+            try:
+                bot.read_market()
+            finally:
+                bot.quote, bot.bars = saved_q, saved_b
+        self.assertGreaterEqual(live_now["peak"], 2)
+
+
 class NewsResultTest(unittest.TestCase):
     """The post-event RESULT alert: when a prepared print LANDS, the desk says
     the number AND what price did -- the answer the prep card could not give."""
