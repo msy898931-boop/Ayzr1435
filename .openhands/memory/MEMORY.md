@@ -1272,20 +1272,6 @@ Detail for all of these lives in `MARKETDESK.md`; the daily log is `2026-11-02.m
 - `trade_log()` مصدر البيانات الوحيد (نفس `_planned_r`/`_money`/`_line` تبع الكروت)،
   و`progress` = `None` بلا هدف — شريط مخمّن كذبة. الاختبارات 761 (+16)، منشور `52428a5`.
 
-## MarketDesk — the ad strip (2026-11-17)
-
-- ⭐ **The owner's ad gets the top of the page WITHOUT eating the trade.** `#adStrip`
-  (one line, newest ad, thumbnail) sits above `#b-best`; the full `#b-ads` box sits
-  under it and stays COLLAPSED. `loadAds()` paints the strip and must never set
-  `box.hidden = false`; only `toggleAds()` opens it. Measured in a browser:
-  `bestTop=178` at load, `309` after a tap. No ad → the strip hides too.
-- ⚠ **NEVER run `app.main()` locally to preview a page.** It starts a second
-  Telegram long-poll on the LIVE token (409s the owner's real bot) and restores the
-  real journal. Preview a STATIC copy of `app.html` via `http.server` with `fetch`
-  stubbed before the page script runs. Bind `0.0.0.0` or the preview host 502s.
-- ⚠ A `\U0001F4E3` escape in a JS string literal renders as literal text — put the
-  real emoji in `app.html`'s JS.
-
 ## MarketDesk — the archive the owner sent (2026-11-12)
 
 - ⭐ **A `work-1-*` download link is a SESSION host — it dies with the sandbox
@@ -2006,3 +1992,28 @@ Detail for all of these lives in `MARKETDESK.md`; the daily log is `2026-11-02.m
 - ⚠ **`nav.tabs button{display:flex}` outranks `[hidden]`** -- the owner's tab
   was visible to friends. Fixed with `button[hidden]{display:none}` + `dropMine()`
   removing the section, button and poll on a 401.
+
+## MarketDesk — the three charts, drawn without a library (2026-11-17)
+
+- ⭐ **The bot can now DRAW, and it cost no dependency.** No `requirements.txt`
+  on purpose (Render installs nothing), so matplotlib/PIL can never ship.
+  `chart_img.py` writes PNG by hand — `zlib` pixels, `struct` chunks — and
+  `gather()` reads every number from `bot`'s own functions, so a picture can
+  never disagree with a card. No plan → no third picture: never draw a trade
+  the desk would refuse.
+- ⭐ **`/health` reports `charts: {ok, images, kb}`**, drawn once per process.
+  The only outside proof the renderer runs where the bot runs — a 200 on
+  `/health` says nothing about an on-demand photo. Live `{ok: True, 2, 42}`.
+- ⚠️ **`render.yaml`'s buildCommand names each file.** A new module absent
+  from it is never compiled, so its syntax error passes the build and surfaces
+  the first time the feature runs. Add every new top-level module there.
+- ⚠️ **`SUBMENUS` were handed out UNFILTERED** — `_menu_rows` hid owner-only
+  buttons from the TOP grid only, so an owner-only button in a dropdown was
+  SHOWN to every guest (tap still refused). `_filtered_rows` now filters every
+  dropdown. Also fixed: the open bell counted `ok = True` without reading
+  `tg.send()`'s return, and `open_bell_text` printed "السوق فتح" above
+  "مسكّر ⛔" — `--selftest` caught the last one.
+- Charts go out on the open bell (owner alone, after the text lands) and on the
+  leaf "📊 شارتات السوق". Labels scale 2 + `_stack_labels` de-collision; bands
+  draw BEFORE candles or they hide the tape. 859 tests, baselines kept.
+
