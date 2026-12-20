@@ -20,6 +20,7 @@ import threading
 import time
 import unittest
 import unittest.mock
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -1880,6 +1881,41 @@ class ReadMarketTest(unittest.TestCase):
             finally:
                 bot.quote, bot.bars = saved_q, saved_b
         self.assertGreaterEqual(live_now["peak"], 2)
+
+    def test_the_pool_is_shared_and_bounded(self):
+        # One pool for the whole process, sized to ONE read plus slack. A pool
+        # per call would give every simultaneous visitor seven threads of their
+        # own, and a free instance has no room for that.
+        self.assertIs(bot.read_market.__globals__["_READ_POOL"], bot._READ_POOL)
+        self.assertEqual(bot._READ_POOL._max_workers, len(bot.FRAMES) + 2)
+
+    def test_a_crowd_is_queued_not_multiplied(self):
+        # Twelve simultaneous reads must not become 84 in-flight requests. The
+        # probe counts frames actually inside the pool at once; the ceiling is
+        # the pool size, whatever the crowd.
+        peak = {"n": 0, "top": 0}
+        lock = threading.Lock()
+        real = bot._frame_stats
+
+        def probe(tf):
+            with lock:
+                peak["n"] += 1
+                peak["top"] = max(peak["top"], peak["n"])
+            time.sleep(0.02)
+            try:
+                return real(tf)
+            finally:
+                with lock:
+                    peak["n"] -= 1
+
+        with FakeFeed(mid=4100.0):
+            bot._frame_stats = probe
+            try:
+                with ThreadPoolExecutor(max_workers=12) as crowd:
+                    list(crowd.map(lambda _: bot.read_market(), range(12)))
+            finally:
+                bot._frame_stats = real
+        self.assertLessEqual(peak["top"], bot._READ_POOL._max_workers)
 
 
 class NewsResultTest(unittest.TestCase):

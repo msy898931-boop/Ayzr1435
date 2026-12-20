@@ -1673,6 +1673,14 @@ TF_AR = {"1d": "يومي", "4h": "4س", "1h": "1س", "30m": "30د",
 # threshold, so the card and the map can never call one tape two things.
 
 
+# ONE pool for every market read, not one per call: a read fans out to seven
+# upstream requests, and a burst of presses on a free instance must not turn
+# into seven threads each. The bound is also backpressure -- a crowd queues
+# here instead of hammering a free feed with parallel reads.
+_READ_POOL = ThreadPoolExecutor(max_workers=len(FRAMES) + 2,
+                               thread_name_prefix="mktread")
+
+
 def _frame_stats(tf: str) -> tuple[int, float | None, float | None, list[float]]:
     """One frame's trend, ATR, RSI and closes -- or a neutral row if it is dead.
 
@@ -1697,11 +1705,10 @@ def read_market() -> dict:
     waiting overlaps. That matters because a surface which must re-read the tape
     (the verify box) was paying the full serial cost on every press.
     """
-    with ThreadPoolExecutor(max_workers=len(FRAMES) + 1) as pool:
-        q_fut = pool.submit(quote)
-        frame_futs = {tf: pool.submit(_frame_stats, tf) for tf in FRAMES}
-        q = q_fut.result()
-        stats = {tf: f.result() for tf, f in frame_futs.items()}
+    q_fut = _READ_POOL.submit(quote)
+    frame_futs = {tf: _READ_POOL.submit(_frame_stats, tf) for tf in FRAMES}
+    q = q_fut.result()
+    stats = {tf: f.result() for tf, f in frame_futs.items()}
     live = float(q.get("mid") or q.get("last") or 0)
     trends, atrs, rsis, gap = {}, {}, {}, {}
     for tf in FRAMES:
