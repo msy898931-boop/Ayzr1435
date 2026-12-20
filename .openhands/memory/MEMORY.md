@@ -1259,6 +1259,19 @@ Detail for all of these lives in `MARKETDESK.md`; the daily log is `2026-11-02.m
 - ⚠ **Render autoDeploy is OFF** for this service — every push still needs the
   owner to click **Deploy**. The chart is on `main`, not yet live.
 
+## MarketDesk — تسجيل صفقة من اللوحة ومتابعتها (2026-11-17)
+
+- ⭐ **المتابعة ما كانت ناقصة — كانت غير مرئية.** `grade()` بتحسم كل صفقة مفتوحة
+  على 5m (أول لمسة؛ شمعة بلمس الوقف والهدف = الوقف)، `_close_card` بتبعت النتيجة،
+  `trade_watch` بتنذر قبل الوقف/الهدف. أي صفقة مسجّلة من اللوحة بتمرق بنفس الحلقة.
+- ⭐ **باب كتابة وحدة `open_trade()`** — نفس رفض الشات: بلا وقف ما في R، ووقف/هدف
+  عالجهة الغلط مرفوض. **وحماية انزلاق 3%** (`MAX_ENTRY_DRIFT`): غلطة رقم بتنحفظ
+  عادي وبتتقيّم لـ R عبثي المالك بيقرأه كنتيجة. ⚠️ فيد السعر لو وقع ما بيمنع الكتابة.
+- ⭐ **`/app` خلف البوابة المشتركة** → تبويب «صفقاتي» مخفي لحد ما `/panel/trades`
+  يرجّع 200 (كوكي المالك بس). الصديق بيشوف صفر تبويب وصفر أرقام بالـHTML.
+- `trade_log()` مصدر البيانات الوحيد (نفس `_planned_r`/`_money`/`_line` تبع الكروت)،
+  و`progress` = `None` بلا هدف — شريط مخمّن كذبة. الاختبارات 761 (+16)، منشور `52428a5`.
+
 ## MarketDesk — the archive the owner sent (2026-11-12)
 
 - ⭐ **A `work-1-*` download link is a SESSION host — it dies with the sandbox
