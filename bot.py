@@ -105,7 +105,12 @@ ADS_MAX = 12                          # more than a screenful is not an ad, it i
 # The people the bot serves from the start. Anyone else who sends /start is
 # added to allow.json when DESK_AUTO_ADD is on -- the bot is private, but adding
 # a friend must not need a redeploy.
-SEED_CHATS = ["933571066"]
+# The owner is FIRST and must stay first: `_backup_chat()` returns
+# SEED_CHATS[0], so the pinned journal lives in his chat and never in a guest's.
+# The three friends were restored at the owner's request (2026-11-17) after
+# being off the bot; they are seeded here as well as in allow.json so a fresh
+# Render boot (no disk) brings them back even if the allow file is gone.
+SEED_CHATS = ["933571066", "8545528489", "7556758323", "997487756"]
 
 # Chats the owner has thrown off the bot. A deny list rather than just a missing
 # seed, because three separate paths hand access back: the seed list, the allow
@@ -113,7 +118,7 @@ SEED_CHATS = ["933571066"]
 # free Render plan has no disk. Subtracting this set at every read is the only
 # way "شيلو" stays true after a restart.
 DENY_CHATS = {c.strip() for c in
-              os.environ.get("DESK_DENY_CHATS", "8545528489").split(",")
+              os.environ.get("DESK_DENY_CHATS", "").split(",")
               if c.strip()}
 # The owner is never deniable, whatever the env says.
 DENY_CHATS.discard(SEED_CHATS[0])
@@ -9410,12 +9415,22 @@ def add_chat(chat: str) -> str:
 
 
 def load_allow() -> set[str]:
+    """The live audience: the file, PLUS the seeds as a floor.
+
+    The seeds used to be a fallback -- they applied only when the allow file was
+    missing -- so on Render, where the file always exists (restored from the
+    pin, or written by the first add), the seeded chats silently never entered
+    the audience. The owner restored three friends and asked for them "مثبّتين":
+    a floor is what permanence means here, and a removal still works because
+    every path goes through `_allowed`, where the deny file wins.
+    """
+    got = set(SEED_CHATS)
     if ALLOW_PATH.exists():
         try:
-            return _allowed(json.loads(ALLOW_PATH.read_text()))
+            got |= {str(c) for c in json.loads(ALLOW_PATH.read_text())}
         except (ValueError, OSError, TypeError):
             pass
-    return _allowed(SEED_CHATS)
+    return _allowed(got)
 
 
 def save_allow(chats: set[str]) -> None:

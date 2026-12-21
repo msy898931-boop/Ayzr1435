@@ -789,20 +789,90 @@ class EntryPointTest(unittest.TestCase):
         self.assertEqual(sorted(started), ["ayzr_plan", "backup", "desk"])
 
 
-class RemovedChatTest(unittest.TestCase):
-    """The owner's "شيلو، خليني بس أنا" must survive every path that could hand
-    the chat back: the seed list, a hand-edited allow file, the pinned backup
-    restored on each Render boot, and a plain message to the bot.
-
-    The deny list is the mechanism, and these tests pin it at each door.
+class RestoredAudienceTest(unittest.TestCase):
+    """The owner asked for his three friends back on 2026-11-17, after they had
+    been taken off. They are seeded, so a Render boot with no disk brings them
+    back even when the allow file is gone -- and they must stay off the deny
+    list, or the seed would be filtered out on every read.
     """
 
-    REMOVED = "8545528489"
+    FRIENDS = ("8545528489", "7556758323", "997487756")
+
+    def test_the_three_friends_are_seeded(self):
+        for cid in self.FRIENDS:
+            self.assertIn(cid, bot.SEED_CHATS,
+                          f"{cid} is not seeded: a fresh boot would drop it")
+
+    def test_the_owner_still_comes_first(self):
+        # `_backup_chat()` is SEED_CHATS[0]: if a guest sorted first, the pinned
+        # journal would be filed in HIS chat instead of the owner's.
+        self.assertEqual(bot.SEED_CHATS[0], "933571066")
+        self.assertEqual(bot._backup_chat(), "933571066")
+
+    def test_none_of_them_is_denied(self):
+        for cid in self.FRIENDS:
+            self.assertNotIn(cid, bot.DENY_CHATS)
+
+    def test_they_receive_the_shared_surfaces(self):
+        # What the owner shares: the trades, the plan, the daily read, the
+        # day's record. That is `_public_chats` -- and it must include them.
+        allow = set(bot.SEED_CHATS)
+        heard = bot._public_chats(allow)
+        for cid in self.FRIENDS:
+            self.assertIn(cid, heard)
+
+    def test_the_desk_and_the_alerts_stay_the_owners_alone(self):
+        # The owner's rule: the market chatter and the desk's own messages
+        # (entry, stop, size, balance) are his. Only the shared surfaces travel.
+        allow = set(bot.SEED_CHATS)
+        saved = bot.OWNER_ONLY
+        bot.OWNER_ONLY = True
+        try:
+            self.assertEqual(bot._desk_chats(allow), [bot._backup_chat()])
+            self.assertEqual(bot._alert_chats(allow), [bot._backup_chat()])
+        finally:
+            bot.OWNER_ONLY = saved
+
+    def test_the_deploy_does_not_re_block_them(self):
+        # render.yaml's DESK_DENY_CHATS is read at import: a value there beats
+        # every other door, so an id left in it would undo the restore silently.
+        import pathlib
+        yml = pathlib.Path(__file__).resolve().parent.parent / "render.yaml"
+        text = yml.read_text(encoding="utf-8")
+        for cid in self.FRIENDS:
+            self.assertNotIn(cid, text,
+                             f"{cid} is still named in render.yaml")
+
+
+class RemovedChatTest(unittest.TestCase):
+    """The owner's "شيلو" must survive every path that could hand a chat back: the
+    seed list, a hand-edited allow file, the pinned backup restored on each
+    Render boot, and a plain message to the bot.
+
+    The deny list is the mechanism, and these tests pin it at each door. They
+    use a STAND-IN id, not a real guest: the owner restored his three friends
+    on 2026-11-17, so pinning a real id here would assert the opposite of what
+    the bot is now supposed to do.
+    """
+
+    REMOVED = "777000111"
     OWNER = bot.SEED_CHATS[0]
+
+    def setUp(self):
+        # The mechanism under test is the deny list, so a stand-in id has to be
+        # ON it for these tests to mean anything.
+        self._deny = set(bot.DENY_CHATS)
+        bot.DENY_CHATS.add(self.REMOVED)
+
+    def tearDown(self):
+        bot.DENY_CHATS.clear()
+        bot.DENY_CHATS.update(self._deny)
 
     def test_the_removed_chat_is_not_seeded(self):
         self.assertNotIn(self.REMOVED, bot.SEED_CHATS)
-        self.assertEqual(bot.SEED_CHATS, [self.OWNER])
+        self.assertEqual(bot.SEED_CHATS[0], self.OWNER,
+                         "the owner must stay first: the pinned backup lives "
+                         "in SEED_CHATS[0]")
 
     def test_it_is_on_the_deny_list(self):
         self.assertIn(self.REMOVED, bot.DENY_CHATS)

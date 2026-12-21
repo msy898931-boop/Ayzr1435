@@ -41,9 +41,11 @@ services:
         value: "0"
       # Chats thrown off the bot. Subtracted on every read, so the allow file
       # and the pinned backup (replayed on each boot, since free Render has no
-      # disk) cannot hand access back.
+      # disk) cannot hand access back. EMPTY on purpose: the owner asked for his
+      # three friends back on 2026-11-17, and a value here would re-block one of
+      # them on every boot no matter what the chat says.
       - key: DESK_DENY_CHATS
-        value: "8545528489"
+        value: ""
       # The news card pulls fresh headlines from Google News (keyless RSS),
       # ARABIC by default (queries: سعر الذهب / الفيدرالي / التضخم / الدولار;
       # feed locale ar / SA), cached 5 minutes. INFORMATION ONLY -- it never
