@@ -1,3 +1,22 @@
+## MarketDesk — the fourth scenario + the duplicate bug (2026-12-21) ⭐⭐
+
+- ⭐ **A missing scenario is usually a missing TARGET, not a missing branch.**
+  The sell-the-floor-break existed but `_levels()` reads the 1h frame only, so a
+  fresh low left nothing under the floor, `_pinned_targets` came back empty and
+  `_pin_plan` refuses a plan with no ladder. `_deep_supports()` (4h/1d pivot lows
+  below the break) is consulted ONLY when the hourly ladder is empty.
+- ⭐ **`_is_auto()` cannot see a pinned row** (no `auto` flag, id starts
+  `pinned-`), so `sync_pinned_plans` put every pinned scenario in BOTH `owned` and
+  `keep/add` → each written twice, and the pinned backup carried the copies.
+  Fixed at both ends: writer excludes `src == pinned` from `owned`; `_parse_plans`
+  collapses a repeated id keeping the FIRST, which heals file/seed/restore.
+- ⭐ **A secret added MID-SESSION is invisible to it.** Probe all casings before
+  concluding the token is dead; only a NEW conversation sees a new secret.
+- ⭐ **`OH_GIT_CREDENTIAL_ACCESS_TOKEN_GITHUB` is an internal HS256 JWT**
+  (`aud: openhands:secret-lookup`), NOT a GitHub PAT — it 401s by design.
+- ⭐ **Render `RENDER_DEPLOY_HOOK` 200 ≠ deployed.** `/health` `commit` is the only
+  oracle; poll `/v1/services/srv-dbo5cmrl550s738p19d0/deploys?limit=1` for `live`.
+
 ## MarketDesk — the PINNED FOUR (2026-11-17) ⭐⭐⭐
 
 - ⭐ **"ثبّتلي الأربعة" is solved by STORING, not by re-deriving.** Deriving every
