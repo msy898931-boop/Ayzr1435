@@ -18,3 +18,7 @@ flybot/bot.py
 backtest/duka_2026.json
 backtest/duka_2026_min.json
 backtest/yahoo_*.json
+
+# Self-test artifacts (charts are rendered per run, the dossier is generated)
+charts/
+DOSSIER-AR.md

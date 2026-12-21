@@ -629,12 +629,13 @@ class PlansOnlyTest(_DbCase):
     def test_the_engine_trades_again_when_the_switch_is_off(self):
         """...and the switch actually switches: PLANS_ONLY=0 restores the desk,
         so the owner can change his mind without a code revert."""
-        saved = (bot.PLANS_ONLY, bot.PLAYBOOK_ONLY)
+        saved = (bot.PLANS_ONLY, bot.PLAYBOOK_ONLY, bot.PINNED_ON)
         bot.PLANS_ONLY = False
         # The engine's OWN entry path is two switches deep now: PLANS_ONLY
         # restores it, but PLAYBOOK_ONLY returns before reaching it. Both off is
         # the desk the owner had before either request.
         bot.PLAYBOOK_ONLY = False
+        bot.PINNED_ON = False
         tg = unittest.mock.Mock()
         p = bot._sized(3000.0, "long", 2990.0)
         pc = {"plan": p, "reason": "ok", "detail": ""}
@@ -650,7 +651,7 @@ class PlansOnlyTest(_DbCase):
                  unittest.mock.patch.object(bot, "desk_is_silenced", return_value=False):
                 bot.desk_tick(tg, {bot.SEED_CHATS[0]}, {})
         finally:
-            bot.PLANS_ONLY, bot.PLAYBOOK_ONLY = saved
+            bot.PLANS_ONLY, bot.PLAYBOOK_ONLY, bot.PINNED_ON = saved
         self.assertEqual(len(bot.all_trades()), before + 1)
 
     def test_the_ladder_columns_are_migrated_onto_an_old_journal(self):
@@ -787,12 +788,13 @@ class EntryPointTest(unittest.TestCase):
         bot.AYZR_PLAN_PUSH = True
         # PLAYBOOK_ONLY stands the push down; this test is about the WIRING, so
         # it runs with the switch off -- the state in which the loop exists.
-        saved_pb = bot.PLAYBOOK_ONLY
+        saved_pb = (bot.PLAYBOOK_ONLY, bot.PINNED_ON)
         bot.PLAYBOOK_ONLY = False
+        bot.PINNED_ON = False
         try:
             bot.start_desk("FAKE", threading.Event())
         finally:
-            bot.PLAYBOOK_ONLY = saved_pb
+            bot.PLAYBOOK_ONLY, bot.PINNED_ON = saved_pb
             (bot.desk_loop, bot.backup_loop, bot.ayzr_plan_loop,
              bot.AYZR_PLAN_PUSH, bot._DESK_TG) = saved
         self.assertEqual(sorted(started), ["ayzr_plan", "backup", "desk"])
@@ -5547,12 +5549,13 @@ class ConfirmWatchTest(unittest.TestCase):
         # These tests are about the WATCHES, which PLAYBOOK_ONLY stands down on
         # purpose. Running them with the switch off exercises the retained path
         # -- the one the switch promises to restore.
-        saved_pb = bot.PLAYBOOK_ONLY
+        saved_pb = (bot.PLAYBOOK_ONLY, bot.PINNED_ON)
         bot.PLAYBOOK_ONLY = False
+        bot.PINNED_ON = False
         try:
             bot.desk_tick(tg, {bot.SEED_CHATS[0]}, seen)
         finally:
-            bot.PLAYBOOK_ONLY = saved_pb
+            bot.PLAYBOOK_ONLY, bot.PINNED_ON = saved_pb
             for p in started:
                 p.stop()
         return handles
@@ -5610,11 +5613,12 @@ class ConfirmWatchTest(unittest.TestCase):
         sent: list[str] = []
         tg = unittest.mock.Mock()
         tg.send.side_effect = lambda c, *a, **k: sent.append(str(c))
-        saved = (bot.CONFIRM_ONLY, bot.PLAYBOOK_ONLY)
+        saved = (bot.CONFIRM_ONLY, bot.PLAYBOOK_ONLY, bot.PINNED_ON)
         bot.CONFIRM_ONLY = True
         # The confirmed card is one of the streams PLAYBOOK_ONLY stands down;
         # this test is about its AUDIENCE, so it runs with the switch off.
         bot.PLAYBOOK_ONLY = False
+        bot.PINNED_ON = False
         try:
             with unittest.mock.patch.object(bot, "confirm_watch",
                                             return_value="CARD"), \
@@ -5623,7 +5627,7 @@ class ConfirmWatchTest(unittest.TestCase):
                                             return_value=True):
                 bot.desk_tick(tg, allow, seen)
         finally:
-            bot.CONFIRM_ONLY, bot.PLAYBOOK_ONLY = saved
+            bot.CONFIRM_ONLY, bot.PLAYBOOK_ONLY, bot.PINNED_ON = saved
         self.assertIn("100", sent, "a guest did not get the confirmed card")
         self.assertIn("200", sent)
         self.assertIn(bot.SEED_CHATS[0], sent, "the owner missed his own card")
@@ -8348,7 +8352,11 @@ class _AutoStubCase(unittest.TestCase):
 
     _GLOBALS = ("PLANS", "read_market", "bars", "_levels", "atr",
                 "AUTO_PLANS", "AUTO_PLANS_MIN_SCORE", "save_plans",
-                "PLANS_PATH", "PLAYBOOK_ONLY")
+                "PLANS_PATH", "PLAYBOOK_ONLY", "PINNED_ON",
+                # The pinned tests stub these two as well; without them in the
+                # snapshot a fake zone/fib pair survives into every later test
+                # in the file -- the same class of leak as the `bars` one.
+                "_zones", "fib_levels")
 
     def setUp(self) -> None:
         self._snapshot = {k: getattr(bot, k) for k in self._GLOBALS}
@@ -8366,6 +8374,7 @@ class _AutoStubCase(unittest.TestCase):
         # tests run with the switch off to exercise the code they were written
         # for. The playbook has its own tests.
         bot.PLAYBOOK_ONLY = False
+        bot.PINNED_ON = False
 
     def tearDown(self) -> None:
         for k, v in self._snapshot.items():
@@ -8386,8 +8395,9 @@ class AutoPlansTest(unittest.TestCase):
 
     def _run(self, closes, live, res, sup, atr15=8.0, plans=(), keep=None):
         saved = (bot.PLANS, bot.read_market, bot.bars, bot._levels, bot.atr,
-                 bot.PLAYBOOK_ONLY)
+                 bot.PLAYBOOK_ONLY, bot.PINNED_ON)
         bot.PLAYBOOK_ONLY = False          # this class pins the LEVEL generator
+        bot.PINNED_ON = False              # ...and not the pinned four
         bot.PLANS = tuple(plans)
         bot.read_market = lambda: {"live": live, "q": {"marketState": "open"},
                                    "trends": {}, "atrs": {}, "rsis": {},
@@ -8400,7 +8410,7 @@ class AutoPlansTest(unittest.TestCase):
             return bot.auto_plans(keep=keep)
         finally:
             (bot.PLANS, bot.read_market, bot.bars, bot._levels,
-             bot.atr, bot.PLAYBOOK_ONLY) = saved
+             bot.atr, bot.PLAYBOOK_ONLY, bot.PINNED_ON) = saved
 
     def _closes(self, base, n=200):
         # A gentle zig-zag so EMA20/50/100 all exist and pivots are real.
@@ -8937,6 +8947,7 @@ class PlaybookOnlyTest(_AutoStubCase):
         # _AutoStubCase forces the LEVEL generator for the classes that pin it.
         # This one pins the opposite default, so it puts the switch back on.
         bot.PLAYBOOK_ONLY = True
+        bot.PINNED_ON = False
 
     def _row(self, direction="short", kind="break", level=3660.0, grade="B",
              entry=3659.5, stop=3669.0, ladder=(3640.0, 3630.0)):
@@ -9095,15 +9106,16 @@ class PlaybookOnlyStreamsTest(unittest.TestCase):
         started = list(mocks.values()) + list(extras.values())
         handles = {n: p.start() for n, p in mocks.items()}
         handles.update({n: p.start() for n, p in extras.items()})
-        saved = bot.PLAYBOOK_ONLY
+        saved = (bot.PLAYBOOK_ONLY, bot.PINNED_ON)
         bot.PLAYBOOK_ONLY = True
+        bot.PINNED_ON = False
         try:
             # NOT `seen or {}`: an EMPTY dict is falsy, so that would hand the
             # desk a throwaway and the latches would vanish with it.
             bot.desk_tick(tg, {bot.SEED_CHATS[0]},
                           {} if seen is None else seen)
         finally:
-            bot.PLAYBOOK_ONLY = saved
+            bot.PLAYBOOK_ONLY, bot.PINNED_ON = saved
             for p in started:
                 p.stop()
         handles["_tg"] = tg
@@ -9147,7 +9159,7 @@ class PlaybookOnlyStreamsTest(unittest.TestCase):
         started = []
         saved = (bot.desk_loop, bot.backup_loop, bot.live_watch_loop,
                  bot.ayzr_plan_loop, bot.AYZR_PLAN_PUSH, bot.PLANS,
-                 bot._DESK_TG, bot.PLAYBOOK_ONLY)
+                 bot._DESK_TG, bot.PLAYBOOK_ONLY, bot.PINNED_ON)
         bot.desk_loop = lambda *a, **k: started.append("desk")
         bot.backup_loop = lambda *a, **k: started.append("backup")
         bot.live_watch_loop = lambda *a, **k: started.append("live_watch")
@@ -9157,12 +9169,13 @@ class PlaybookOnlyStreamsTest(unittest.TestCase):
                       "direction": "long", "targets": [], "label": "",
                       "conf": "", "size": "", "why": ""},)
         bot.PLAYBOOK_ONLY = True
+        bot.PINNED_ON = False
         try:
             bot.start_desk("FAKE", threading.Event())
         finally:
             (bot.desk_loop, bot.backup_loop, bot.live_watch_loop,
              bot.ayzr_plan_loop, bot.AYZR_PLAN_PUSH, bot.PLANS,
-             bot._DESK_TG, bot.PLAYBOOK_ONLY) = saved
+             bot._DESK_TG, bot.PLAYBOOK_ONLY, bot.PINNED_ON) = saved
         self.assertEqual(sorted(started), ["backup", "desk"])
 
 
@@ -9178,6 +9191,7 @@ class PlaybookBecomesTradeTest(_AutoStubCase):
     def setUp(self) -> None:
         super().setUp()
         bot.PLAYBOOK_ONLY = True
+        bot.PINNED_ON = False
         bot.PLANS_ALERT_ONLY = False      # the owner asked for real trades
         bot.PLANS = ()
         self._live = 3700.0
@@ -9316,13 +9330,16 @@ class PlaybookSourceSwitchTest(unittest.TestCase):
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
-        self._saved = (bot.PLANS_PATH, bot.AUTO_PLANS, bot.PLAYBOOK_ONLY)
+        self._saved = (bot.PLANS_PATH, bot.AUTO_PLANS, bot.PLAYBOOK_ONLY,
+                       bot.PINNED_ON)
         bot.PLANS_PATH = pathlib.Path(self._tmp.name) / "plans.json"
         bot.AUTO_PLANS = True
         bot.PLAYBOOK_ONLY = True
+        bot.PINNED_ON = False
 
     def tearDown(self) -> None:
-        bot.PLANS_PATH, bot.AUTO_PLANS, bot.PLAYBOOK_ONLY = self._saved
+        (bot.PLANS_PATH, bot.AUTO_PLANS, bot.PLAYBOOK_ONLY,
+         bot.PINNED_ON) = self._saved
         self._tmp.cleanup()
 
     def _plan(self, pid, src=None, level=3600.0):
@@ -9393,3 +9410,340 @@ class PlaybookSourceSwitchTest(unittest.TestCase):
         got = bot.playbook_plans()
         self.assertEqual([p["level"] for p in got], [3663.67],
                          "the stale row still vetoed the playbook")
+
+
+class PinnedFourTest(_AutoStubCase):
+    """The owner's own table, pinned: FOUR scenarios from TWO zones, and they
+    do not churn.
+
+    "هدول بدي ياك تثبتلي ياهن ونمشي عليهن ... وبس صار في مناطق جديدة واكتمال
+    اهداف منبدلن تلقائيا" -- so the two refusals here matter as much as the two
+    behaviours: the set must NOT be rewritten on an unchanged tape, and it MUST
+    be rewritten when a scenario delivers or a new zone appears.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        bot.PINNED_ON = True
+        bot.PLAYBOOK_ONLY = True
+        bot.PLANS = ()
+
+    def _bars(self, base, n=200, spread=1.2):
+        return [{"openTime": f"2026-12-15T{i % 24:02d}:00:00Z",
+                 "open": base + ((i % 10) - 5) * spread,
+                 "high": base + ((i % 10) - 5) * spread + 2.0,
+                 "low": base + ((i % 10) - 5) * spread - 2.0,
+                 "close": base + ((i % 10) - 5) * spread,
+                 "isOpen": False, "tickVolume": 1000.0} for i in range(n)]
+
+    def _stub(self, live=3644.0, res=(3663.67, 3685.01), sup=(3643.79, 3641.42),
+              day=(3640.22, 3690.39), atr15=5.5, atr1h=13.3):
+        bot.read_market = lambda: {
+            "live": live, "q": {"marketState": "open", "low": day[0],
+                                "high": day[1]},
+            "trends": {}, "atrs": {"1h": atr1h}, "rsis": {}, "gap": {}}
+        bot._levels = lambda lv: (list(res), list(sup))
+        # Frame-aware: `bars(tf)` is stubbed per frame so the 15m and 1h reads
+        # get their OWN volatility. A stub that keyed off len(b) handed both
+        # frames the same ATR, which silently widened the floor/ceiling
+        # separation rule and dropped the ceiling pair -- the test was wrong,
+        # not the rule.
+        bot.bars = lambda tf, limit=300: self._bars(live, n=300 if tf == "1h"
+                                                    else 200)
+        bot.atr = lambda b: atr1h if len(b) >= 250 else atr15
+        bot._zones = lambda lv: ([], [(3643.79, 24)])
+        bot.fib_levels = lambda lv: {"levels": [
+            {"ratio": 0.236, "price": 3640.30},
+            {"ratio": 0.382, "price": 3656.83}]}
+
+    def test_the_four_are_two_zones_read_twice(self):
+        """Each zone carries BOTH of its outcomes: the floor holds or gives
+        way, the ceiling holds or gives way. That is why the four are stable --
+        they are two levels, not four opinions."""
+        self._stub()
+        got = bot.pinned_scenarios()
+        kinds = sorted((p["direction"], p["kind"]) for p in got)
+        self.assertEqual(kinds, [("long", "break"), ("long", "reject"),
+                                 ("short", "break"), ("short", "reject")],
+                         "the four are not the owner's four")
+        self.assertEqual(len(got), 4)
+
+    def test_every_scenario_names_its_frame_and_its_gate(self):
+        """A break is confirmed on the HOUR, a rejection on the QUARTER -- the
+        owner wrote those two conditions himself and they are not the same
+        claim, so neither may be silently read on the other's frame."""
+        self._stub()
+        for p in bot.pinned_scenarios():
+            self.assertIn(p["tf"], ("1h", "15m"))
+            self.assertEqual(p["tf"], "1h" if p["kind"] == "break" else "15m",
+                             f"{p['id']} reads its close on the wrong frame")
+            self.assertIsNotNone(p["confirm"])
+            self.assertEqual(len(p["zone"]), 2)
+
+    def test_a_stop_is_always_outside_the_zone_it_belongs_to(self):
+        """The stop protects the ZONE, not the exact level: a floor five levels
+        deep has to be cleared entirely before the thesis is wrong."""
+        self._stub()
+        for p in bot.pinned_scenarios():
+            lo, hi = p["zone"]
+            if p["direction"] == "long":
+                self.assertLessEqual(p["stop"], lo,
+                                     f"{p['id']}: a long stop must sit under the band")
+            else:
+                self.assertGreaterEqual(p["stop"], hi,
+                                        f"{p['id']}: a short stop must sit over the band")
+
+    def test_the_targets_are_market_prices_never_round_numbers(self):
+        """Every rung must come from a level the desk publishes -- the owner
+        reads the targets and has to find them on his own page."""
+        self._stub()
+        known = {3663.67, 3685.01, 3643.79, 3641.42, 3640.30, 3656.83}
+        for p in bot.pinned_scenarios():
+            self.assertTrue(p["targets"], f"{p['id']} has no target")
+            for t in p["targets"]:
+                self.assertTrue(
+                    any(abs(t - k) < 3.0 for k in known),
+                    f"{p['id']}: target {t} is not a level the desk prints")
+
+    def test_an_unchanged_tape_rewrites_nothing(self):
+        """THE refusal the owner asked for: no churn. Same tape, twice, and
+        the second pass must not touch the file or the set."""
+        self._stub()
+        bot.sync_pinned_plans()
+        first = [dict(p) for p in bot.PLANS]
+        self.assertEqual(len(first), 4)
+        moved = bot.sync_pinned_plans()
+        self.assertEqual(moved, {}, "an unchanged tape moved the scenarios")
+        self.assertEqual([dict(p) for p in bot.PLANS], first)
+
+    def test_a_delivered_scenario_is_retired_and_replaced(self):
+        """"اكتمال اهداف" is the first of the two events that justify a
+        rewrite: a scenario that reached its last rung is spent, and leaving it
+        armed means waiting for an entry that already paid."""
+        self._stub()
+        bot.sync_pinned_plans()
+        long_reject = next(p for p in bot.PLANS
+                           if p["direction"] == "long" and p["kind"] == "reject")
+        last = max(long_reject["targets"])
+        # Price walks through the ladder's last rung: the scenario delivered.
+        self._stub(live=last + 1.0)
+        moved = bot.sync_pinned_plans()
+        self.assertIn(long_reject["id"], [p["id"] for p in moved.get("done", [])],
+                      "a delivered scenario was not retired")
+
+    def test_a_new_zone_re_derives_the_pair(self):
+        """"صار في مناطق جديدة" is the other event: the market moving to a new
+        floor is a reason to re-read, and the old pair must not linger."""
+        self._stub()
+        bot.sync_pinned_plans()
+        old_ids = {p["id"] for p in bot.PLANS}
+        # A genuinely new floor and ceiling.
+        self._stub(live=3700.0, res=(3720.0, 3740.0), sup=(3690.0, 3680.0),
+                   day=(3680.0, 3745.0))
+        moved = bot.sync_pinned_plans()
+        self.assertTrue(moved.get("added"), "a new zone armed nothing")
+        new_ids = {p["id"] for p in bot.PLANS if p.get("src") == bot.PINNED_SRC}
+        self.assertTrue(new_ids - old_ids, "the pair did not move to the new zone")
+
+    def test_the_owners_own_plans_are_never_touched(self):
+        """A/B/C are his, and a generator that rewrites them is the bug that
+        already shipped once."""
+        mine = {"id": "A", "kind": "break", "level": 3700.0,
+                "direction": "short", "targets": [3680.0], "label": "ملكي",
+                "conf": "", "size": "", "why": ""}
+        bot.PLANS = (mine,)
+        self._stub()
+        bot.sync_pinned_plans()
+        self.assertIn(mine, bot.PLANS, "the generator ate the owner's plan")
+        self.assertTrue(any(p.get("src") == bot.PINNED_SRC for p in bot.PLANS))
+
+    def test_a_dead_read_never_disarms_the_desk(self):
+        """A read failure must leave the armed set exactly as it was -- an
+        empty read is not evidence that the scenarios are wrong."""
+        self._stub()
+        bot.sync_pinned_plans()
+        before = [dict(p) for p in bot.PLANS]
+        bot.read_market = lambda: {"live": 0, "q": {}, "trends": {},
+                                   "atrs": {}, "rsis": {}, "gap": {}}
+        self.assertEqual(bot.sync_pinned_plans(), {})
+        self.assertEqual([dict(p) for p in bot.PLANS], before)
+
+    def test_a_floor_and_a_ceiling_too_close_are_not_two_decisions(self):
+        """The live bug: a 3.5-point floor produced a buy AND a sell inside
+        half an hour and neither paid. A ceiling inside the floor's own band is
+        the other edge of one decision, not a second scenario."""
+        # Ceiling only 2 points above the floor: one zone, not two.
+        self._stub(live=3644.0, res=(3646.0,), sup=(3643.79, 3641.42))
+        got = bot.pinned_scenarios()
+        # ONE zone was read, so ONE pair exists -- not two pairs. The floor's
+        # band may widen to swallow the nearby level (that is the point of a
+        # band), but the ceiling must not survive as a SEPARATE decision: that
+        # is what produced a buy and a sell inside half an hour on the live
+        # tape, and neither paid.
+        self.assertEqual(len(got), 2,
+                         f"one zone produced {len(got)} scenarios, not a pair")
+        zones = {tuple(p["zone"]) for p in got}
+        self.assertEqual(len(zones), 1,
+                         f"two zones survived a floor/ceiling collision: {zones}")
+
+
+class PinnedFiresTest(_AutoStubCase):
+    """The four are only worth pinning if the market can FIRE them -- so these
+    drive `plans_watch` against a real bar and a pinned plan."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        bot.PINNED_ON = True
+
+    def _plan(self, direction, kind, level, zone, confirm, tf, stop, targets):
+        return {"id": f"pinned-{kind}-{direction}-{level}", "kind": kind,
+                "level": level, "direction": direction, "zone": zone,
+                "confirm": confirm, "tf": tf, "stop": stop,
+                "targets": targets, "label": "", "conf": "", "size": "",
+                "why": "", "auto": True, "src": bot.PINNED_SRC}
+
+    def _bar(self, o, h, lo, c):
+        return {"openTime": "2026-12-21T10:00:00Z", "open": o, "high": h,
+                "low": lo, "close": c, "isOpen": False, "tickVolume": 1000}
+
+    def _watch(self, plan, bar, live):
+        bot.PLANS = (plan,)
+        bot.read_market = lambda: {"live": live, "q": {"marketState": "open"},
+                                   "trends": {}, "atrs": {}, "rsis": {},
+                                   "gap": {}}
+        bot.bars = lambda tf, limit=300: [self._bar(1, 2, 1, 1)] * 2 + [bar]
+        return bot.plans_watch({})
+
+    def test_the_floor_holding_fires_the_buy(self):
+        """Touching the band and closing back above it IS the rejection the
+        owner wrote as "لمس الدعم وطلع".
+
+        The close must clear the band's top by `PLAN_EPS_PTS`, the same margin
+        every other plan uses to tell "closed AT the level" from "closed through
+        it" -- a close sitting inside the band is not a rejection, it is the
+        band still being tested.
+        """
+        p = self._plan("long", "reject", 3641.42, [3640.22, 3641.42],
+                       3641.42, "15m", 3633.31, [3656.83, 3663.67])
+        fired = self._watch(p, self._bar(3642, 3646, 3640.5, 3645.5), 3645.5)
+        self.assertIsNotNone(fired, "the floor held and nothing fired")
+
+    def test_a_close_still_inside_the_band_is_not_a_rejection(self):
+        """A bar that wicks the floor and closes INSIDE the band has not been
+        rejected -- it is still being tested. Firing here is how the desk tells
+        the owner to buy a floor that is about to break."""
+        p = self._plan("long", "reject", 3641.42, [3640.22, 3641.42],
+                       3641.42, "15m", 3633.31, [3656.83])
+        self.assertIsNone(
+            self._watch(p, self._bar(3642, 3642.2, 3640.5, 3641.0), 3641.0),
+            "a close inside the band was called a rejection")
+
+    def test_a_wick_that_stays_above_the_band_fires_nothing(self):
+        """A bar that never entered the zone did not test it."""
+        p = self._plan("long", "reject", 3641.42, [3640.22, 3641.42],
+                       3641.42, "15m", 3633.31, [3656.83])
+        self.assertIsNone(
+            self._watch(p, self._bar(3645, 3646, 3644.5, 3645.5), 3645.5),
+            "a bar that never touched the zone fired the scenario")
+
+    def test_the_floor_giving_way_fires_the_sell(self):
+        """A close under the floor is the break, and it is read on the hour."""
+        p = self._plan("short", "break", 3640.22, [3640.22, 3641.42],
+                       3640.22, "1h", 3648.75, [3627.84, 3613.58])
+        fired = self._watch(p, self._bar(3641, 3641.5, 3635.0, 3636.0), 3636.0)
+        self.assertIsNotNone(fired, "the floor broke and nothing fired")
+
+    def test_a_break_reads_its_own_frame_not_the_desks_default(self):
+        """A 1h break must not be confirmed by a 15m close: that would restate
+        the owner's condition as something easier than he wrote."""
+        p = self._plan("short", "break", 3640.22, [3640.22, 3641.42],
+                       3640.22, "1h", 3648.75, [3627.84])
+        seen: dict = {}
+        bot.PLANS = (p,)
+        bot.read_market = lambda: {"live": 3638.0, "q": {"marketState": "open"},
+                                   "trends": {}, "atrs": {}, "rsis": {},
+                                   "gap": {}}
+
+        def fake_bars(tf, limit=300):
+            # The 15m frame closes through the level; the 1h frame does NOT.
+            if tf == "1h":
+                return [self._bar(3641, 3642, 3640.5, 3641.0)] * 3
+            return [self._bar(3641, 3642, 3637.0, 3637.5)] * 3
+        bot.bars = fake_bars
+        self.assertIsNone(bot.plans_watch(seen),
+                          "a 15m close confirmed a scenario that asks for an hour")
+
+
+class PinnedSpeaksOnceTest(_AutoStubCase):
+    """The four are announced when they MOVE, and never otherwise. "بس صار في
+    مناطق جديدة واكتمال اهداف منبدلن" -- a desk that re-announces an unchanged
+    set is a desk the owner mutes."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        bot.PINNED_ON = True
+        bot.PLANS = ()
+        bot._stub_read = {
+            "live": 3644.0,
+            "q": {"marketState": "open", "low": 3640.22, "high": 3690.39},
+            "trends": {}, "atrs": {"1h": 13.3}, "rsis": {}, "gap": {}}
+        bot.read_market = lambda: dict(bot._stub_read)
+        bot._levels = lambda lv: ([3663.67, 3685.01], [3643.79, 3641.42])
+        bot.bars = lambda tf, limit=300: [
+            {"openTime": f"2026-12-15T{i % 24:02d}:00:00Z", "open": 3644.0,
+             "high": 3646.0, "low": 3642.0, "close": 3644.0,
+             "isOpen": False, "tickVolume": 1000.0} for i in range(300)]
+        bot.atr = lambda b: 13.3 if len(b) >= 250 else 5.5
+        bot._zones = lambda lv: ([], [(3643.79, 24)])
+        bot.fib_levels = lambda lv: {"levels": [
+            {"ratio": 0.236, "price": 3640.30},
+            {"ratio": 0.382, "price": 3656.83}]}
+
+    def _tg(self):
+        sent: list[str] = []
+        tg = unittest.mock.Mock()
+        # Capture the TEXT, not the chat id: the assertion is about what the
+        # owner reads.
+        tg.send.side_effect = lambda c, text="", **k: sent.append(str(text))
+        return tg, sent
+
+    def test_the_message_names_the_reason_and_the_four(self):
+        bot.sync_pinned_plans()
+        moved = {"added": list(bot.PLANS), "done": [],
+                 "reason": "منطقة جديدة"}
+        msg = bot._pinned_msg(moved, 3644.0)
+        self.assertIn("منطقة جديدة", msg, "the reason is not named")
+        for p in bot.PLANS:
+            self.assertIn(bot.num(p["level"]).replace("\u200f", ""),
+                          msg.replace("\u200f", ""),
+                          f"{p['id']} is missing from its own announcement")
+        self.assertIn("تصمد", msg, "the bracket is not explained")
+
+    def test_the_message_says_what_was_delivered(self):
+        bot.sync_pinned_plans()
+        spent = dict(bot.PLANS[0])
+        moved = {"added": list(bot.PLANS), "done": [spent],
+                 "reason": "أهداف تحققت"}
+        msg = bot._pinned_msg(moved, 3644.0)
+        self.assertIn("أهداف تحققت", msg)
+        self.assertIn("خلصت", msg, "a delivered scenario was not named")
+
+    def test_an_unchanged_set_sends_nothing(self):
+        """The desk cycle must be silent when the four did not move."""
+        tg, sent = self._tg()
+        seen: dict = {}
+        bot.sync_pinned_plans()               # first arm: the four exist
+        seen.clear()
+        bot._refresh_plans_quiet(tg, set(), seen, None)
+        pinned = [c for c in sent if "سيناريوهاتك الأربعة" in c]
+        self.assertEqual(pinned, [],
+                         "an unchanged set re-announced itself")
+
+    def test_the_first_arm_speaks(self):
+        """A fresh book must be announced: the owner has to read the four
+        before any of them can fire."""
+        tg, sent = self._tg()
+        seen: dict = {}
+        bot._refresh_plans_quiet(tg, set(), seen, None)
+        pinned = [c for c in sent if "سيناريوهاتك الأربعة" in c]
+        self.assertEqual(len(pinned), 1, f"the first arm said nothing: {sent}")

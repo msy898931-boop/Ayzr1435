@@ -313,6 +313,15 @@ PLAYBOOK_ONLY = os.environ.get("DESK_PLAYBOOK_ONLY", "1").strip().lower() not in
 # a counter-trend C is exactly how a desk becomes a noise machine, and the owner
 # asked for "احترافي وبسيط".
 PLAYBOOK_GRADES = ("A", "B")
+# PINNED FOUR. The owner's final shape: "هدول بدي ياك تثبتلي ياهن ونمشي عليهن"
+# -- four scenarios from two zones (the floor holds / gives way, the ceiling
+# holds / gives way), kept as they are until a NEW zone appears or a scenario
+# reaches its targets. Everything downstream reads `PINNED_ON` (the desk, the
+# map, `_drop_auto`), so it lives here with the other master switches and not
+# next to the generator that consumes it.
+PINNED_ON = os.environ.get("DESK_PINNED", "1").strip().lower() not in \
+    ("0", "off", "no", "false")
+PINNED_SRC = "pinned"
 # The rest gap: after a trade CLOSES (a win or a loss), the desk waits this many
 # minutes before it may open the next one. The owner asked for it once -- a fresh
 # signal one second after a stop is usually the SAME move taken again. He has
@@ -525,6 +534,16 @@ def _parse_plans(spec: str) -> tuple[dict, ...]:
             # trading just because it was armed yesterday. `_drop_auto` uses
             # this to purge the mismatch.
             **({"src": str(p["src"])} if p.get("src") else {}),
+            # A PINNED scenario's own three fields. Without them a reload would
+            # silently turn a band back into a single price and a 1h confirm
+            # back into the desk's default frame -- the stored scenario would
+            # come back as a DIFFERENT, easier trade than the one he read.
+            **({"zone": [float(p["zone"][0]), float(p["zone"][1])]}
+               if isinstance(p.get("zone"), (list, tuple)) and len(p["zone"]) == 2
+               else {}),
+            **({"confirm": float(p["confirm"])}
+               if p.get("confirm") is not None else {}),
+            **({"tf": str(p["tf"])} if p.get("tf") else {}),
             # Provenance survives a reload: a level the desk moved on its own
             # must still say so after a restart, or the owner finds a number he
             # never wrote with nothing to explain it.
@@ -611,7 +630,8 @@ def _drop_auto(plans) -> tuple[dict, ...]:
     # to the playbook -- and it names a level the current analysis does not
     # print. Watching it would trade a scenario the owner cannot see on his page,
     # so it is dropped here rather than left armed until the next refresh.
-    want = "playbook" if PLAYBOOK_ONLY else "levels"
+    want = (PINNED_SRC if PINNED_ON
+            else "playbook" if PLAYBOOK_ONLY else "levels")
     return tuple(p for p in plans
                  if not _is_auto(p) or p.get("src") == want)
 
@@ -11367,7 +11387,11 @@ def _plan_entry_spent(plan: dict, close: float) -> bool:
     """
     if plan.get("kind") != "break" or plan.get("stop") is None:
         return False
-    lvl = float(plan["level"])
+    # Measured from the price the plan says confirms it. A pinned break names
+    # its own gate (the band's far edge); reading the raw level would call a
+    # break "spent" that has only just reached the gate.
+    gate = plan.get("confirm")
+    lvl = float(plan["level"] if gate is None else gate)
     d = 1 if plan["direction"] == "long" else -1
     past = (float(close) - lvl) * d
     if past <= 0:
@@ -11414,37 +11438,70 @@ def plans_watch(seen: dict) -> dict | None:
     live = float(m["live"])
     if live <= 0:
         return None
-    try:
-        b = closed(bars(CONFIRM_TF, 300), CONFIRM_TF)
-    except Exception:  # noqa: BLE001
-        return None
-    if len(b) < 3:
-        return None
-    last = b[-1]
-    close = float(last["close"])
-    high = float(last["high"])
-    low = float(last["low"])
+    # Each plan names the frame its own close is read on. A pinned scenario is
+    # confirmed on the hour when it is a BREAK and on the quarter when it is a
+    # REJECT -- "إغلاق ساعة تحت الأرضية" and "إغلاق ربع ساعة فوقها" are two
+    # different claims, and reading both on one frame would silently restate the
+    # owner's condition as something easier. A plan with no `tf` keeps the
+    # desk's own CONFIRM_TF, exactly as before.
+    cache: dict = {}
+
+    def frame(tf: str):
+        if tf not in cache:
+            try:
+                cache[tf] = closed(bars(tf, 300), tf)
+            except Exception:  # noqa: BLE001
+                cache[tf] = []
+        return cache[tf]
 
     fired: dict = seen.setdefault("plans", {})
     for plan in plans:
+        b = frame(str(plan.get("tf") or CONFIRM_TF))
+        if len(b) < 3:
+            continue
+        last = b[-1]
+        close = float(last["close"])
+        high = float(last["high"])
+        low = float(last["low"])
         key = plan["id"]
         lvl = plan["level"]
         long_side = plan["direction"] == "long"
+        # A pinned scenario names the BAND that counts as reaching it, and the
+        # price a close must clear. Reading the band instead of the exact level
+        # is what lets "لمس 3,640-3,644" be one scenario instead of four: the
+        # owner drew a zone, and a wick to the top of it is a test of the floor.
+        zone = plan.get("zone")
+        lo = float(zone[0]) if zone else lvl
+        hi = float(zone[1]) if zone else lvl
+        conf = plan.get("confirm")
         if plan["kind"] == "break":
-            # A close THROUGH the level, on the plan's own side.
-            through = (close >= lvl + PLAN_EPS_PTS if long_side
-                       else close <= lvl - PLAN_EPS_PTS)
-            back = (close <= lvl - PLAN_EPS_PTS if long_side
-                    else close >= lvl + PLAN_EPS_PTS)
+            # A close THROUGH the level, on the plan's own side. The confirm
+            # price, when the plan names one, is the level the close must beat.
+            gate = float(conf) if conf is not None else lvl
+            through = (close >= gate + PLAN_EPS_PTS if long_side
+                       else close <= gate - PLAN_EPS_PTS)
+            back = (close <= gate - PLAN_EPS_PTS if long_side
+                    else close >= gate + PLAN_EPS_PTS)
         else:
             # A WICK past the level and a close BACK on the origin side: a long
             # rejects a floor (wicks below, closes above); a short rejects a
-            # ceiling (wicks above, closes below).
-            through = (low <= lvl - PLAN_EPS_PTS if long_side
-                       else high >= lvl + PLAN_EPS_PTS) and (
-                close >= lvl + PLAN_EPS_PTS if long_side
-                else close <= lvl - PLAN_EPS_PTS)
-            back = (close < lvl if long_side else close > lvl)
+            # ceiling (wicks above, closes below). The wick only has to reach
+            # the NEAR edge of the band -- that is what touching a zone means.
+            gate = float(conf) if conf is not None else lvl
+            if zone:
+                # A BAND: the wick only has to REACH the zone -- entering it is
+                # what touching a floor means -- and the close has to come back
+                # out past the far edge. Demanding `eps` beyond the near edge
+                # would have required price to cross most of a 3.5-point band
+                # before the rejection counted, which is not a rejection.
+                touched = (low <= hi if long_side else high >= lo)
+            else:
+                touched = (low <= lvl - PLAN_EPS_PTS if long_side
+                           else high >= lvl + PLAN_EPS_PTS)
+            through = touched and (
+                close >= gate + PLAN_EPS_PTS if long_side
+                else close <= gate - PLAN_EPS_PTS)
+            back = (close < lo if long_side else close > hi)
         if not through:
             if back:
                 fired.pop(key, None)     # price left the level: re-arm
@@ -11742,12 +11799,21 @@ def _plan_status(plan: dict, live: float, res: list[float],
     lvl = float(plan["level"])
     long_side = plan["direction"] == "long"
     eps = PLAN_EPS_PTS
-    # A break's event has happened once price is beyond the level on the plan's
-    # side; a reject's is spent once price has crossed to the far side, because
-    # the wick-and-return it waited for can no longer form on the right side.
+    # A pinned scenario is a BAND with its own gate: "the floor gives way" is
+    # not fired just because price is a few points under the top of the band,
+    # and "the ceiling holds" is not fired while price is still sitting on it.
+    # Reading the raw level called both fired the moment price drifted inside
+    # the zone -- so a scenario would be reported spent before it ever spoke.
+    zone = plan.get("zone")
+    conf = plan.get("confirm")
+    gate = float(conf) if conf is not None else lvl
     if plan["kind"] == "break":
-        if (live >= lvl + eps) if long_side else (live <= lvl - eps):
+        if (live >= gate + eps) if long_side else (live <= gate - eps):
             return {"state": "fired", "why": "السعر تجاوز المستوى — الحدث صار"}
+    elif zone:
+        lo, hi = float(zone[0]), float(zone[1])
+        if (live < lo - eps) if long_side else (live > hi + eps):
+            return {"state": "fired", "why": "السعر عبر المستوى — الارتداد صار"}
     elif (live < lvl - eps) if long_side else (live > lvl + eps):
         return {"state": "fired", "why": "السعر عبر المستوى — الارتداد صار"}
     if (isinstance(atr_1h, (int, float)) and atr_1h > 0
@@ -12142,6 +12208,423 @@ def playbook_plans(m: dict | None = None, keep: int | None = None) -> list[dict]
     return out[:cap]
 
 
+# ---- THE PINNED FOUR ------------------------------------------------------
+# The owner's decision, in his words: "هدول بدي ياك تثبتلي ياهن ونمشي عليهن".
+# Four scenarios, always the same four shapes, and they do NOT churn:
+#
+#   buy  reject -- the floor held: price came into it and closed back above
+#   sell break  -- the floor gave way: a 1h bar closed below it
+#   sell reject -- the ceiling held: price came into it and closed back below
+#   buy  break  -- the ceiling gave way: a 1h bar closed above it
+#
+# They are re-derived ONLY when a genuinely new zone appears or a scenario
+# reaches its targets. A generator that rewrites its output every cycle is how
+# the desk ended up renaming the same level twice an hour; the owner asked for
+# the opposite, so a stored scenario is kept verbatim -- its own stop and its
+# own ladder, untouched -- until one of those two events happens.
+# Two levels closer than this are one zone, not two. Measured on the 15m ATR:
+# the floor that produced the four scenarios was five levels inside 3.5 points,
+# which the old code printed as five separate supports. Half a 15m ATR is what
+# merges them back into the one band the owner drew by hand (3,640-3,644).
+PINNED_ZONE_ATR = 0.5
+# The stop sits this far past the zone edge, in 1h ATRs. The hour is the frame
+# the structure lives on, so its volatility is the right ruler for "outside the
+# level". On the tape that produced the owner's own numbers this lands within
+# ~2 points of the stops he wrote by hand (3,634 / 3,648 / 3,672.67 / 3,656).
+PINNED_STOP_ATR = 0.5
+PINNED_TARGETS = 3
+# The floor and the ceiling must be at least this far apart, in points, before
+# both can be traded: closer than this and the two brackets are one decision.
+PINNED_MIN_GAP_PTS = 8.0
+# What makes a level "strong" in the owner's sense. This is the SAME bar the
+# desk already uses when it grades a setup (10 touches on the 1h frame), not a
+# second definition -- a level the desk calls proven on one card must be proven
+# on the next, or the two surfaces argue about the same price.
+PROVEN_TOUCHES = 10
+
+
+def _cluster_levels(prices, tol: float) -> list[dict]:
+    """Group nearby prices into zones -- the answer to "five layers, not five levels".
+
+    The live tape that started this printed 3,643.79 · 3,641.42 · 3,640.30 as
+    three separate supports, plus fib 23.6 at 3,640.30 and the day's low at
+    3,640.22. Five facts inside 3.5 points, and the report listed them apart, so
+    the single most important thing on the page -- that price is standing on a
+    floor five deep -- was the one thing it never said. Clustering says it.
+
+    Returns [{"lo", "hi", "mid", "n"}] sorted by price, where `n` is how many
+    distinct levels fell inside the band.
+    """
+    ps = sorted({round(float(x), 2) for x in prices})
+    out: list[dict] = []
+    for p in ps:
+        if out and p - out[-1]["hi"] <= tol:
+            out[-1]["hi"] = p
+            out[-1]["n"] += 1
+            out[-1]["mid"] = round((out[-1]["lo"] + p) / 2, 2)
+        else:
+            out.append({"lo": p, "hi": p, "mid": p, "n": 1})
+    return out
+
+
+def _floor_ceiling(live: float, res: list[float], sup: list[float],
+                   fib: dict | None,
+                   zs: list[tuple[float, int]] | None,
+                   zb: list[tuple[float, int]] | None,
+                   day_lo: float | None, day_hi: float | None,
+                   atr15: float | None,
+                   atr1h: float | None = None) -> tuple[dict | None, dict | None]:
+    """The floor price is standing on and the wall it is fighting.
+
+    Two steps, and the order matters. The PIVOTS choose the price -- they are
+    the levels the report's own resistance/support section prints, so a
+    scenario can never point somewhere the owner has not read. Then every pool
+    the desk already trusts (pivots, supply/demand zones, fib, the day's own
+    extreme) widens that price into the BAND he actually sees, which is how
+    five supports inside 3.5 points become the one floor they really are.
+
+    It invents nothing: every price in the result came from a pool the desk
+    already publishes.
+    """
+    tol = max(1.0, (atr15 or 5.0) * PINNED_ZONE_ATR)
+    b1h: list = []
+    ttol = max(1.0, (atr1h or 1.0) * 0.25)
+    with suppress(Exception):
+        b1h = bars("1h", 300)
+    fib_lv = [l["price"] for l in ((fib or {}).get("levels") or [])]
+    touch: dict = {}
+    for p, n in list(zs or []) + list(zb or []):
+        touch[round(float(p), 2)] = int(n)
+
+    # A LEVEL THE PRICE IS STANDING ON IS STILL THE FLOOR. Filtering strictly
+    # `x < live` dropped the floor the moment price ticked two cents into it --
+    # 3,640.22 vanished and the next support 12 points down became "the floor",
+    # so the four were re-derived by a 0.02 move. That is the churn the owner
+    # asked to stop, and it also meant the buy-reject could never fire, because
+    # the band it was written for disappeared exactly when price reached it.
+    # So a band counts while price is INSIDE it, within one tolerance.
+    below = [x for x in sup if x <= live + tol]
+    below += [p for p, _ in (zb or []) if p <= live + tol]
+    below += [x for x in fib_lv if x <= live + tol]
+    if day_lo:
+        below.append(float(day_lo))
+    above = [x for x in res if x >= live - tol]
+    above += [p for p, _ in (zs or []) if p >= live - tol]
+    above += [x for x in fib_lv if x >= live - tol]
+    if day_hi:
+        above.append(float(day_hi))
+    # Every price the desk publishes, for widening a chosen pivot into its band.
+    all_lv = below + above
+
+    # A scenario must be REACHABLE today. Without this the search could name a
+    # ceiling 74 points up on a day that had travelled 50, which is a scenario
+    # the desk can never hand the owner. The reach is the day's own range,
+    # floored by two hours of volatility so a quiet morning does not shrink it
+    # to nothing.
+    day_span = (float(day_hi) - float(day_lo)) if (day_hi and day_lo) else 0.0
+    reach = max(2.0 * (atr1h or 10.0), day_span)
+    below = [x for x in below if live - x <= reach]
+    above = [x for x in above if x - live <= reach]
+
+    def proven(price: float) -> int:
+        """How many times the market has turned away from this price.
+
+        The desk's own measure (1h frame, quarter of its ATR), so this agrees
+        with the touch counts the report prints instead of inventing a second
+        definition of "strong".
+        """
+        t = max((touch.get(round(x, 2), 0) for x in (price,)), default=0)
+        return max(t, _touches(price, b1h, ttol) if b1h else 0)
+
+    def pick(pool: list[float]) -> dict | None:
+        """THE STRUCTURAL LEVEL, then its band.
+
+        The PIVOTS decide where a scenario lives, because those are the levels
+        the owner reads in the report's own resistance/support section -- the
+        same numbers, in the same order. Ranking every pool together failed
+        twice on the live tape: by layer depth it picked a ceiling 70 points
+        away, and by touch count it picked a 3-touch supply zone because a
+        level near the current price is touched constantly and a wall 22 points
+        up is not. Touch count is proximity-biased; a pivot is not.
+
+        So: the nearest pivot on the right side that has PROVEN itself, else
+        the nearest pivot. Then every pool widens that price into the band the
+        owner actually sees (pivots, supply/demand zones, fib, the day's own
+        extreme), so "3,640.22-3,641.42" is one floor and not three supports.
+        """
+        cands = sorted((float(x) for x in pool), key=lambda v: abs(v - live))
+        if not cands:
+            return None
+        chosen = next((c for c in cands if proven(c) >= PROVEN_TOUCHES),
+                      cands[0])
+        band = [x for x in all_lv if abs(x - chosen) <= tol]
+        band.append(chosen)
+        lo, hi = min(band), max(band)
+        return {"lo": round(lo, 2), "hi": round(hi, 2),
+                "mid": round(chosen, 2), "n": len({round(x, 2) for x in band})}
+
+    # The CHOICE pool is the pivots alone -- `res`/`sup`, the numbers section 5
+    # of the report prints as "المقاومة والدعم". Supply/demand zones and fib
+    # are allowed to WIDEN the chosen price into its band, never to choose it:
+    # a 3-touch supply area near price is touched constantly and would out-score
+    # a real resistance wall simply by sitting closer, which is exactly how the
+    # ceiling came out at 3,653.33 instead of the 34-touch 3,663.67 the owner
+    # reads on his own page.
+    pivots = [float(x) for x in list(res) + list(sup)]
+    # WHAT YOU CAN ACT ON NOW IS A PIVOT, OR THE ZONE YOU ARE STANDING IN.
+    # Price sitting inside a multi-touch demand zone makes that zone the floor,
+    # even though no pivot sits at its edge -- that is what "السعر قاعد على
+    # أرضية" means, and it is how the owner's own 3,640-3,644 floor exists.
+    # A zone ABOVE price is not a ceiling: it is supply you have to travel to,
+    # and the thing you travel to is a pivot. So the containing zone joins both
+    # pools while the pivots supply the distance.
+    containing = [float(p) for p, _ in (zb or []) if abs(float(p) - live) <= tol]
+    containing += [float(p) for p, _ in (zs or []) if abs(float(p) - live) <= tol]
+    floor = pick([x for x in pivots + containing if x <= live + tol])
+    # SEPARATION, or the four are really two. The floor and the ceiling must be
+    # far enough apart that each can move without touching the other, otherwise
+    # "buy the hold" and "sell the break" fire on the same few-point wiggle --
+    # exactly what happened on the tape that started this, where a 3.5-point
+    # floor produced a buy and a sell inside half an hour and neither paid.
+    # So a ceiling inside the floor's own band (or within one ATR of it) is not
+    # a ceiling: it is the other edge of the same decision.
+    gap = max(PINNED_MIN_GAP_PTS, (atr15 or 5.0) * 1.5)
+    cands = [x for x in pivots + containing if x >= live - tol]
+    if floor:
+        cands = [x for x in cands if x - floor["hi"] >= gap]
+    return floor, pick(cands)
+
+
+def _pinned_targets(direction: str, entry: float, cands: list[float],
+                    n: int = PINNED_TARGETS) -> list[float]:
+    """The next structure levels beyond `entry`, nearest first.
+
+    Taken from the market's own prices only (pivots, fib, the opposite zone), so
+    a rung is never a round number. Duplicates inside a point collapse, and a
+    level behind the entry is history, not a target.
+    """
+    d = 1 if direction == "long" else -1
+    seen: list[float] = []
+    for x in sorted((float(c) for c in cands if c is not None),
+                    key=lambda v: (v - entry) * d):
+        if (x - entry) * d <= 0:
+            continue
+        if any(abs(x - s) <= 1.0 for s in seen):
+            continue
+        seen.append(round(x, 2))
+        if len(seen) >= n:
+            break
+    return seen
+
+
+def _pin_plan(direction: str, kind: str, level: float, zone: list[float],
+              confirm: float, tf: str, stop: float, targets: list[float],
+              label: str, why: str) -> dict | None:
+    """One pinned scenario, in the shape `plans_watch` already understands.
+
+    `zone` is the band that counts as touching the level, `confirm` the price a
+    close must clear, and `tf` the frame that close is read on -- three fields
+    the older plans did not carry, which is why `plans_watch` treats a plan
+    without them exactly as it always did.
+    """
+    if not targets:
+        return None
+    d = 1 if direction == "long" else -1
+    if (stop - level) * d >= 0:
+        return None                       # a stop on the wrong side is not a stop
+    return {
+        "id": f"{PINNED_SRC}-{kind}-{direction}-{round(level, 2)}",
+        "kind": kind, "level": round(level, 2), "direction": direction,
+        "zone": [round(float(zone[0]), 2), round(float(zone[1]), 2)],
+        "confirm": round(float(confirm), 2), "tf": tf,
+        "stop": round(float(stop), 2),
+        "targets": [round(float(x), 2) for x in targets],
+        "label": label, "conf": "", "size": "",
+        "why": why, "auto": True, "src": PINNED_SRC,
+    }
+
+
+def pinned_scenarios(m: dict | None = None) -> list[dict]:
+    """The owner's four, re-derived from the tape. Never more, never fewer.
+
+    Two zones make four scenarios, because each zone carries both of its own
+    outcomes: the floor can HOLD (buy the reject) or GIVE WAY (sell the break),
+    and the ceiling the same. That is exactly the table the owner wrote, and it
+    is why the four are stable -- they are two levels, read twice.
+
+    A missing zone drops its pair rather than inventing one. Returns [] on any
+    read failure: a generator must never kill the desk.
+    """
+    if not AUTO_PLANS:
+        return []
+    try:
+        m = m or read_market()
+    except Exception:  # noqa: BLE001 - a generator must never kill the desk
+        return []
+    live = float((m or {}).get("live") or 0)
+    if live <= 0:
+        return []
+    try:
+        res, sup = _levels(live)
+    except Exception:  # noqa: BLE001
+        return []
+    fib = {}
+    with suppress(Exception):
+        fib = fib_levels(live)
+    zs: list[tuple[float, int]] = []
+    zb: list[tuple[float, int]] = []
+    with suppress(Exception):
+        zs, zb = _zones(live)
+    atr15 = atr1h = None
+    with suppress(Exception):
+        atr15 = atr(closed(bars("15m", 300), "15m"))
+    with suppress(Exception):
+        atr1h = atr(closed(bars("1h", 300), "1h"))
+    q = (m or {}).get("q") or {}
+    floor, ceil = _floor_ceiling(
+        live, res, sup, fib, zs, zb, q.get("low"), q.get("high"),
+        atr15, atr1h)
+    buf = max(1.5, (atr1h or 10.0) * PINNED_STOP_ATR)
+    struct = list(res) + list(sup) + [
+        l["price"] for l in ((fib or {}).get("levels") or [])]
+
+    out: list[dict] = []
+    if floor:
+        z = [floor["lo"], floor["hi"]]
+        deep = (f"{floor['n']} طبقات" if floor["n"] > 1 else "مستوى")
+        # THE FLOOR HOLDS -> buy the rejection, stop under the whole band.
+        tgt = _pinned_targets("long", floor["hi"], struct)
+        cand = _pin_plan(
+            "long", "reject", floor["hi"], z, floor["hi"], "15m",
+            floor["lo"] - buf, tgt,
+            f"شراء ارتداد من الأرضية {num(floor['lo'])}–{num(floor['hi'])}",
+            f"الأرضية {deep} بين {num(floor['lo'])} و{num(floor['hi'])} — "
+            f"لمسها وإغلاق 15د فوقها = الشراء، والوقف تحت الطبقة السفلى.")
+        if cand:
+            out.append(cand)
+        # THE FLOOR GIVES WAY -> sell the break, confirmed on the hour.
+        tgt = _pinned_targets("short", floor["lo"], struct)
+        cand = _pin_plan(
+            "short", "break", floor["lo"], z, floor["lo"], "1h",
+            floor["hi"] + buf, tgt,
+            f"بيع كسر الأرضية {num(floor['lo'])}",
+            f"إغلاق ساعة تحت {num(floor['lo'])} = الأرضية انكسرت، "
+            f"وتحتها ستوبات الشاريين.")
+        if cand:
+            out.append(cand)
+    if ceil:
+        z = [ceil["lo"], ceil["hi"]]
+        thick = (f"{ceil['n']} طبقات" if ceil["n"] > 1 else "مستوى")
+        # THE CEILING HOLDS -> sell the rejection, stop over the whole band.
+        tgt = _pinned_targets("short", ceil["lo"], struct)
+        cand = _pin_plan(
+            "short", "reject", ceil["lo"], z, ceil["lo"], "15m",
+            ceil["hi"] + buf, tgt,
+            f"بيع ارتداد من الحيط {num(ceil['lo'])}–{num(ceil['hi'])}",
+            f"الحيط {thick} بين {num(ceil['lo'])} و{num(ceil['hi'])} — "
+            f"لمسه وإغلاق 15د تحته = البيع، والوقف فوق الطبقة العليا.")
+        if cand:
+            out.append(cand)
+        # THE CEILING GIVES WAY -> buy the break, confirmed on the hour.
+        tgt = _pinned_targets("long", ceil["hi"], struct)
+        cand = _pin_plan(
+            "long", "break", ceil["hi"], z, ceil["hi"], "1h",
+            ceil["lo"] - buf, tgt,
+            f"شراء كسر الحيط {num(ceil['hi'])}",
+            f"إغلاق ساعة فوق {num(ceil['hi'])} = الحيط انفتح، "
+            f"وفوقه ستاوبات البائعين.")
+        if cand:
+            out.append(cand)
+    return out[:4]
+
+
+def _pinned_done(plan: dict, live: float) -> bool:
+    """Has this scenario already delivered? Then it is spent, not stale.
+
+    "مناخد تحديث للسيناريوهات" -- a scenario that reached its last target is
+    finished business, and leaving it armed means the desk keeps waiting for an
+    entry that already paid. The test is the LAST rung, so a runner is not cut
+    short: only the full ladder ends the scenario.
+    """
+    tg = [float(x) for x in (plan.get("targets") or [])]
+    if not tg:
+        return False
+    last = max(tg) if plan.get("direction") == "long" else min(tg)
+    d = 1 if plan.get("direction") == "long" else -1
+    return (live - last) * d >= 0
+
+
+def sync_pinned_plans(m: dict | None = None) -> dict:
+    """Keep the four current -- and touch them ONLY when the market moved.
+
+    Two events justify a rewrite, and nothing else does:
+
+      * a scenario reached its targets  -> it is spent, and its pair is re-read;
+      * the zone itself changed         -> a NEW zone appeared, which is the one
+                                           thing the owner said should trigger a
+                                           fresh analysis.
+
+    Anything else returns {} and writes nothing. That is the whole point: the
+    desk used to regenerate on every cycle, so the same level was renamed, moved
+    and re-announced all day. A stable set is what makes the four watchable.
+    """
+    if not (PINNED_ON and AUTO_PLANS):
+        return {}
+    try:
+        m = m or read_market()
+    except Exception:  # noqa: BLE001 - a generator must never kill the desk
+        return {}
+    live = float((m or {}).get("live") or 0)
+    if live <= 0:
+        return {}
+    stored = [p for p in PLANS if p.get("src") == PINNED_SRC]
+    owned = [p for p in PLANS if not _is_auto(p)]
+    done = [p for p in stored if _pinned_done(p, live)]
+    alive = [p for p in stored if p not in done]
+
+    # THE FOUR STAY VERBATIM WHILE THE MARKET IS STILL IN THEIR AREA. This is
+    # the whole request, and it cannot be met by re-deriving every cycle: the
+    # level pools are SPLIT AT THE LIVE PRICE, so a floor price is standing on
+    # stops arriving as a support at all and the next one down becomes "the
+    # floor". Re-deriving on a 2-cent tick moved the pair 12 points -- the exact
+    # churn the owner asked to stop, and it also meant the buy-reject could
+    # never fire, because its band vanished the moment price reached it.
+    #
+    # So the scenarios are kept as they were ANNOUNCED, and the only question
+    # each cycle is whether the area they describe is still the area price is
+    # trading in. One ATR outside the bracket is the boundary: inside it, these
+    # are still the right four; outside it, the market has left and the pair is
+    # genuinely stale.
+    pad = max(PINNED_MIN_GAP_PTS, float((m or {}).get("atrs", {}).get("1h")
+                                        or 0) or 10.0)
+    if alive:
+        lo = min(p["zone"][0] for p in alive)
+        hi = max(p["zone"][1] for p in alive)
+        if lo - pad <= live <= hi + pad:
+            if not done:
+                return {}                  # unchanged area, nothing delivered
+            # A delivery retires its own scenario; the pair it belonged to is
+            # re-read below, because a spent rung changes what is left to aim at.
+            if len(alive) == len(stored):
+                return {}
+
+    fresh = pinned_scenarios(m)
+    if not fresh:
+        return {}                          # a bad read must not disarm the desk
+    fresh_ids = {p["id"] for p in fresh}
+    keep = [p for p in alive if p["id"] in fresh_ids]
+    keep_ids = {p["id"] for p in keep}
+    add = [p for p in fresh if p["id"] not in keep_ids]
+    gone = [p for p in stored if p not in keep]
+
+    if not add and not gone:
+        return {}                          # nothing moved: say nothing
+    save_plans(list(owned) + list(keep) + list(add))
+    globals()["PLANS"] = tuple(list(owned) + list(keep) + list(add))
+    return {"added": add, "done": done,
+            "reason": "أهداف تحققت" if done else "منطقة جديدة"}
+
+
 def _level_plans(m: dict | None = None, keep: int | None = None) -> list[dict]:
     """Decide the desk's OWN scenarios from the tape, or none at all.
 
@@ -12287,6 +12770,8 @@ def auto_plans(m: dict | None = None, keep: int | None = None) -> list[dict]:
     runs, so the switch still means what it says and no code has to be reverted
     to get the previous desk back.
     """
+    if PINNED_ON:
+        return pinned_scenarios(m)
     if PLAYBOOK_ONLY:
         return playbook_plans(m, keep)
     return _level_plans(m, keep)
@@ -12304,6 +12789,15 @@ def refresh_auto_plans(m: dict | None = None) -> list[dict]:
     returns [] and writes nothing, which is what keeps the chat quiet.
     """
     if not AUTO_PLANS:
+        return []
+    # THE PINNED FOUR HAS ITS OWN WRITER. `auto_plans` returns the four when
+    # PINNED_ON, so letting this pass also write them would arm them here first
+    # -- and then `sync_pinned_plans`, which is the function that knows WHY a
+    # rewrite is allowed, would find nothing changed and stay silent forever.
+    # Worse, this pass rewrites whenever any derived price drifts by a cent,
+    # which is exactly the churn the owner asked to stop. One writer, and it is
+    # the one that refuses.
+    if PINNED_ON:
         return []
     fresh = auto_plans(m)
     if not fresh:
@@ -12337,6 +12831,48 @@ def _auto_plans_msg(made: list[dict], live: float) -> str:
         lines.append("")
     lines.append(f"<i>السعر {num(live)} · هدول سيناريوهاتي أنا، "
                  "ما لمست سيناريوهاتك.</i>")
+    return "\n".join(lines)
+
+
+def _pinned_msg(moved: dict, live: float) -> str:
+    """Say that the four changed, and WHY -- never silently.
+
+    A scenario that changes shape without a word is worse than a stale one: the
+    owner would place an order against a plan he never read. So this names the
+    reason first ("أهداف تحققت" / "منطقة جديدة"), then the four as they now
+    stand, then the two facts he needs to read them correctly: that each zone
+    carries a BRACKET (only one side can happen) and that the other three do not
+    disappear while one fires.
+    """
+    added = moved.get("added") or []
+    done = moved.get("done") or []
+    lines = ["🎯 <b>سيناريوهاتك الأربعة — تحديث</b>", ""]
+    lines.append(f"<i>السبب: {esc(moved.get('reason') or 'منطقة جديدة')}</i>")
+    if done:
+        lines.append("")
+        lines.append("<b>خلصت (جابت أهدافها):</b>")
+        for p in done:
+            d = "🟢 شراء" if p["direction"] == "long" else "🔴 بيع"
+            lines.append(f"   ✔️ {d} · {esc(p.get('label') or '')}")
+    if added:
+        lines.append("")
+        lines.append("<b>السيناريوهات هلّق:</b>")
+        for p in added:
+            d = "🟢 شراء" if p["direction"] == "long" else "🔴 بيع"
+            kind = "كسر" if p["kind"] == "break" else "ارتداد"
+            tf = p.get("tf") or CONFIRM_TF
+            tf_ar = {"15m": "ربع ساعة", "1h": "ساعة", "30m": "نص ساعة",
+                     "4h": "4 ساعات"}.get(tf, tf)
+            lines.append(f"{d} · {kind} عند <b>{num(p['level'])}</b> "
+                         f"<i>(إغلاق {tf_ar})</i>")
+            lines.append(f"   🛑 {num(p['stop'])} · 🎯 "
+                         + " ← ".join(num(t) for t in p["targets"][:3]))
+            if p.get("why"):
+                lines.append(f"   <i>{esc(p['why'])}</i>")
+            lines.append("")
+    lines.append(f"<i>السعر {num(live)} · الأرضية إلها سيناريوين (بتصمد "
+                 "أو بتنكسر) والحيط نفس الشي — بس واحد فيهن بيصير. "
+                 "وما بتنشال إلا لما تجيب أهدافها أو تطلع منطقة جديدة.</i>")
     return "\n".join(lines)
 
 
@@ -13036,6 +13572,19 @@ def _refresh_plans_quiet(tg: Telegram, allow: set[str], seen: dict,
             live = read_market().get("live") or 0
             for c in _desk_chats(allow):
                 tg.send(c, _auto_plans_msg(added, live))
+        # (When PINNED_ON, `refresh_auto_plans` above stands down and this is
+        # the only writer of the book.)
+        # THE PINNED FOUR. Its own pass, because it has a different job: not
+        # "arm anything new the tape offers" but "keep these four, and rewrite
+        # them ONLY when a zone changed or a scenario delivered". It runs after
+        # `refresh_auto_plans` so it sees the set that pass produced, and it
+        # speaks only when it actually moved something.
+        if PINNED_ON:
+            pin_moved = sync_pinned_plans()
+            if pin_moved and _auto_plans_msg_due(seen, time.time()):
+                live = read_market().get("live") or 0
+                for c in _desk_chats(allow):
+                    tg.send(c, _pinned_msg(pin_moved, live))
 
 
 def desk_tick(tg: Telegram, allow: set[str], seen: dict) -> None:
