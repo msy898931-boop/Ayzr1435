@@ -12417,6 +12417,27 @@ def _pinned_targets(direction: str, entry: float, cands: list[float],
     return seen
 
 
+def _deep_supports(below: float) -> list[float]:
+    """Confirmed pivot lows BELOW `below`, from the frames wider than the hour.
+
+    A floor that gives way needs somewhere to aim, and `_levels` reads the hour
+    only: right after a fresh low it has no support left underneath, so the
+    break-short scenario was dropped outright -- "الأرضية بتنهار" had no target
+    and `_pin_plan` refuses a scenario without one. The 4h and 1d pivots are
+    levels the desk already prints on its own charts, so this invents nothing;
+    it just looks further down than the hour does.
+
+    Nearest first. A dead frame contributes nothing rather than killing the
+    generator, the same rule every other read here follows.
+    """
+    out: set[float] = set()
+    for tf in ("4h", "1d"):
+        with suppress(Exception):
+            _highs, lows = pivots(bars(tf, 300), 3, 3)
+            out.update(round(float(x), 2) for x in lows if x < below)
+    return sorted(out, reverse=True)
+
+
 def _pin_plan(direction: str, kind: str, level: float, zone: list[float],
               confirm: float, tf: str, stop: float, targets: list[float],
               label: str, why: str) -> dict | None:
@@ -12503,7 +12524,14 @@ def pinned_scenarios(m: dict | None = None) -> list[dict]:
         if cand:
             out.append(cand)
         # THE FLOOR GIVES WAY -> sell the break, confirmed on the hour.
+        # The ladder aims at structure UNDER the floor. When the hour has none
+        # (a fresh low), the wider frames supply it -- otherwise this scenario
+        # silently vanished, which is the half of the four the owner kept
+        # asking for: "بيع بكسر الأرضية مع إغلاق تحتها".
         tgt = _pinned_targets("short", floor["lo"], struct)
+        if not tgt:
+            tgt = _pinned_targets("short", floor["lo"],
+                                  struct + _deep_supports(floor["lo"]))
         cand = _pin_plan(
             "short", "break", floor["lo"], z, floor["lo"], "1h",
             floor["hi"] + buf, tgt,

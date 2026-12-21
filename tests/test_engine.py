@@ -8356,7 +8356,11 @@ class _AutoStubCase(unittest.TestCase):
                 # The pinned tests stub these two as well; without them in the
                 # snapshot a fake zone/fib pair survives into every later test
                 # in the file -- the same class of leak as the `bars` one.
-                "_zones", "fib_levels")
+                "_zones", "fib_levels",
+                # `_deep_supports` reads the wide frames through this, so the
+                # break-short tests stub it. A leaked fake pivot list silently
+                # rewrote every later test's structure read.
+                "pivots")
 
     def setUp(self) -> None:
         self._snapshot = {k: getattr(bot, k) for k in self._GLOBALS}
@@ -9814,3 +9818,83 @@ class PinnedSurvivesRestartTest(_AutoStubCase):
         moved["live"] = float(moved["live"]) + 3.0
         self.assertEqual(bot.sync_pinned_plans(moved), {},
                          "a 3-point move after restart re-derived the four")
+
+
+class BreakShortAlwaysArmedTest(_AutoStubCase):
+    """The fourth scenario: sell the floor breaking, confirmed on the hour.
+
+    It kept disappearing. The ladder aims at structure UNDER the floor, and
+    `_levels` reads the hour only -- so right after a fresh low there was
+    nothing below to aim at, `_pin_plan` refused a scenario with no targets,
+    and the desk silently dropped half of one pair. The owner asked for it
+    twice; these tests make the silence a failure.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        bot.PINNED_ON = True
+        bot.PLANS = ()
+        self._pin_dir = pathlib.Path(tempfile.mkdtemp())
+        bot.PLANS_PATH = self._pin_dir / "plans.json"
+        bot.read_market = lambda: {
+            "live": 3620.0,
+            "q": {"marketState": "open", "low": 3612.47, "high": 3690.39},
+            "trends": {}, "atrs": {"1h": 14.0}, "rsis": {}, "gap": {}}
+        # The hour has NO support under the floor: the exact case that used to
+        # drop the scenario.
+        bot._levels = lambda lv: ([3663.67, 3685.01], [3613.58])
+        bot._zones = lambda lv: ([(3663.67, 34)], [(3613.58, 12)])
+        bot.fib_levels = lambda lv: {"levels": [], "extensions": {}}
+        bot.bars = lambda tf, limit=300: [
+            {"openTime": f"2026-12-15T{i % 24:02d}:00:00Z", "open": 3620.0,
+             "high": 3622.0 if tf == "15m" else 3700.0,
+             "low": 3618.0, "close": 3620.0,
+             "isOpen": False, "tickVolume": 1000.0} for i in range(300)]
+        bot.atr = lambda b: 5.0 if b and b[-1]["high"] < 3660 else 14.0
+        # The wider frames are where the deep lows live.
+        bot.pivots = lambda b, l=3, r=3: ([], [3587.30, 3570.73, 3557.80, 3426.72])
+
+    def _short_break(self):
+        got = [p for p in bot.pinned_scenarios()
+               if p["direction"] == "short" and p["kind"] == "break"]
+        self.assertEqual(len(got), 1, "the floor-break scenario is missing")
+        return got[0]
+
+    def test_it_is_armed_even_with_no_hourly_support_below(self):
+        p = self._short_break()
+        # The break level is the LOWER edge of the floor band: the day's own low
+        # widens the pivot at 3,613.58 down to 3,612.47, and a break is judged
+        # on the far edge -- a close inside the band is not a break.
+        self.assertEqual(p["level"], 3612.47)
+        self.assertTrue(p["targets"], "a break with no target is a wish")
+
+    def test_it_is_confirmed_by_an_hourly_close_below(self):
+        p = self._short_break()
+        self.assertEqual(p["tf"], "1h",
+                         "the owner's condition is a CLOSE below, on the hour")
+        self.assertEqual(p["confirm"], 3612.47)
+
+    def test_its_stop_is_above_the_level(self):
+        p = self._short_break()
+        self.assertGreater(p["stop"], p["level"],
+                           "a short's stop must sit above its entry")
+
+    def test_its_targets_are_real_deep_pivots_below(self):
+        p = self._short_break()
+        self.assertEqual(p["targets"], [3587.30, 3570.73, 3557.80])
+        for t in p["targets"]:
+            self.assertLess(t, p["level"], "a short's target must be below")
+
+    def test_a_dead_wide_frame_does_not_kill_the_generator(self):
+        def boom(*a, **k):
+            raise RuntimeError("feed down")
+        bot.pivots = boom
+        got = bot.pinned_scenarios()
+        self.assertTrue(got, "a dead frame must not empty the whole set")
+
+    def test_an_hourly_target_wins_when_it_exists(self):
+        # With support under the floor on the hour, the hour's own ladder is
+        # used and the deep frames are not consulted at all.
+        bot._levels = lambda lv: ([3663.67, 3685.01], [3613.58, 3600.00])
+        p = self._short_break()
+        self.assertEqual(p["targets"][0], 3600.00)
