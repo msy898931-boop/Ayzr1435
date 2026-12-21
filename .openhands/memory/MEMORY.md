@@ -1,3 +1,25 @@
+## MarketDesk — playbook-only: the desk trades section 11 and nothing else (2026-11-17)
+
+- ⭐ **`PLAYBOOK_ONLY` (`DESK_PLAYBOOK_ONLY`, default ON) is the master gate.**
+  `desk_tick` under it does ONLY `maybe_daily_analysis` + `_settle_and_narrate`;
+  `start_desk` no longer starts `live_watch_loop`/`ayzr_plan_loop`. The daily
+  analysis still goes out (it is the SOURCE), and a held position still reports
+  its own close — the switch silences the desk, not the book.
+- ⭐ **`playbook_plans()` reads the SAME rows `map_analysis` prints**, so the
+  armed scenario and the printed line cannot disagree. `_level_plans` is the
+  retired generator behind the switch. Only A/B arm; C prints, never trades.
+  The map follows for free: `map_payload()["armed"]` reads `PLANS`.
+- ⚠️ **A generator that treats its own last output as a constraint can DEADLOCK
+  against it.** A stale `auto-` plan vetoed the fresh playbook row at the same
+  level → empty read → `refresh_auto_plans` returns early on empty → the stale
+  rows stay forever and nothing ever arms again. Fix: previous rows must not
+  veto a fresh read; only the owner's rows and the current output do. Generated
+  rows now carry `src` (playbook|levels) and `_drop_auto` purges mismatches.
+- ⚠️ `/map.json` answers **401** to curl (`secure: on`) — correct, not a
+  failure. `/health` `commit` is the deploy oracle; `node --check` on the
+  extracted `<script>` proves the page still parses.
+- 895 tests. ruff 44 / mypy 3 = HEAD baseline.
+
 ## MarketDesk — the owner's web panel (2026-11-17)
 
 - ⭐ **"Add a shortcut" is what you get when there is NO install button.** Proved
