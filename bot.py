@@ -551,7 +551,21 @@ def _parse_plans(spec: str) -> tuple[dict, ...]:
                 "refreshed_at": str(p.get("refreshed_at") or "")}
                if p.get("refreshed_from") is not None else {}),
         })
-    return tuple(out)
+    # The id is a plan's identity everywhere else (`plan_statuses`,
+    # `_plan_taken_by`, the refresh writers), so two rows sharing one are always
+    # a corrupted store, never two scenarios. The old `owned + keep` write did
+    # exactly that to every pinned row, and the duplicates then survived in the
+    # pinned backup. Collapsing them here cleans a file, an env seed and a
+    # restore alike, and keeps the FIRST copy -- the one that was written first.
+    seen: set[str] = set()
+    unique: list[dict] = []
+    for p in out:
+        pid = str(p["id"])
+        if pid in seen:
+            continue
+        seen.add(pid)
+        unique.append(p)
+    return tuple(unique)
 
 
 # ON by default: the owner asked for it in his words -- "خلي البوت يقرر بدالي
@@ -12606,7 +12620,12 @@ def sync_pinned_plans(m: dict | None = None) -> dict:
     if live <= 0:
         return {}
     stored = [p for p in PLANS if p.get("src") == PINNED_SRC]
-    owned = [p for p in PLANS if not _is_auto(p)]
+    # A pinned row is NOT the owner's, even though `_is_auto` says so: it has no
+    # `auto` flag and its id starts with `pinned-`, not `auto-`. Writing it into
+    # `owned` as well as into `keep`/`add` put the same scenario in the file
+    # twice, and the desk then read one row as a duplicate it had to police.
+    owned = [p for p in PLANS
+             if not _is_auto(p) and p.get("src") != PINNED_SRC]
     done = [p for p in stored if _pinned_done(p, live)]
     alive = [p for p in stored if p not in done]
 

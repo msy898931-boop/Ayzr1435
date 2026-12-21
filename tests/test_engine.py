@@ -9898,3 +9898,49 @@ class BreakShortAlwaysArmedTest(_AutoStubCase):
         bot._levels = lambda lv: ([3663.67, 3685.01], [3613.58, 3600.00])
         p = self._short_break()
         self.assertEqual(p["targets"][0], 3600.00)
+
+
+class PinnedRowsAreNeverDuplicatedTest(unittest.TestCase):
+    """A pinned scenario must appear ONCE in the store.
+
+    `sync_pinned_plans` classified a pinned row as the OWNER's (`_is_auto` looks
+    for an `auto` flag or an `auto-` id; a pinned row has neither) and wrote it
+    into `owned` AND into `keep`/`add`. The file then held every pinned scenario
+    twice, and the pinned backup carried the copies across restarts. Two rows
+    with one id are never two scenarios -- the id is the identity everywhere
+    else -- so both the writer and the reader now refuse to produce them.
+    """
+
+    def test_parse_collapses_duplicate_ids(self):
+        row = {"id": "pinned-break-long-3663.67", "direction": "long",
+               "kind": "break", "level": 3663.67, "src": "pinned",
+               "targets": [3670.0]}
+        out = bot._parse_plans(json.dumps([row, dict(row)]))
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["id"], "pinned-break-long-3663.67")
+
+    def test_parse_keeps_the_first_copy_of_a_duplicate(self):
+        first = {"id": "x", "direction": "long", "kind": "break", "level": 100.0}
+        second = {"id": "x", "direction": "long", "kind": "break", "level": 200.0}
+        out = bot._parse_plans(json.dumps([first, second]))
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["level"], 100.0)
+
+    def test_distinct_ids_are_all_kept(self):
+        rows = [{"id": f"pinned-{i}", "direction": "long", "kind": "break",
+                 "level": 100.0 + i, "src": "pinned"} for i in range(4)]
+        out = bot._parse_plans(json.dumps(rows))
+        self.assertEqual(len(out), 4)
+
+    def test_a_pinned_row_is_not_the_owners(self):
+        """The classification that caused the duplicate write.
+
+        `_is_auto` cannot see a pinned row (no flag, no `auto-` prefix), so the
+        writer must exclude it by source instead of trusting that predicate.
+        """
+        pinned = {"id": "pinned-break-long-3663.67", "direction": "long",
+                  "kind": "break", "level": 3663.67, "src": "pinned"}
+        self.assertFalse(bot._is_auto(pinned))
+        owned = [p for p in (pinned,)
+                 if not bot._is_auto(p) and p.get("src") != bot.PINNED_SRC]
+        self.assertEqual(owned, [])
