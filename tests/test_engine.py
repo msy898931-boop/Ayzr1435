@@ -9747,3 +9747,70 @@ class PinnedSpeaksOnceTest(_AutoStubCase):
         bot._refresh_plans_quiet(tg, set(), seen, None)
         pinned = [c for c in sent if "سيناريوهاتك الأربعة" in c]
         self.assertEqual(len(pinned), 1, f"the first arm said nothing: {sent}")
+
+
+class PinnedSurvivesRestartTest(_AutoStubCase):
+    """A restart must hand back the SAME four, and must not re-announce them.
+
+    Render has no disk and restarts freely, so "persist" is only real if the
+    saved rows come back byte-identical and the next sync stays quiet. The
+    first version of this test passed the wrong shape to `_parse_plans` and
+    "proved" the opposite, so it goes through `load_plans` -- the function the
+    bot actually calls.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        bot.PINNED_ON = True
+        bot.PLANS = ()
+        self._pin_dir = pathlib.Path(tempfile.mkdtemp())
+        bot.PLANS_PATH = self._pin_dir / "plans.json"
+        # Price sits BETWEEN the floor and the wall, clear of both by more than
+        # PLAN_EPS_PTS -- `_pin_plan` refuses a scenario at the live price, so a
+        # stub that parks price on the floor arms only half the four.
+        bot.read_market = lambda: {
+            "live": 3652.0,
+            "q": {"marketState": "open", "low": 3640.22, "high": 3690.39},
+            "trends": {}, "atrs": {"1h": 13.3}, "rsis": {}, "gap": {}}
+        # Levels BEYOND both zones: a break scenario needs somewhere to aim,
+        # and `_pin_plan` drops it when the ladder comes back empty.
+        bot._levels = lambda lv: ([3663.67, 3685.01, 3698.98],
+                                  [3643.79, 3641.42, 3613.58])
+        # Frame-aware like the real feed: the 1h ATR is the wide one, and the
+        # derivation leans on that difference for stops and the area.
+        bot.bars = lambda tf, limit=300: [
+            {"openTime": f"2026-12-15T{i % 24:02d}:00:00Z", "open": 3652.0,
+             "high": 3653.0 if tf == "15m" else 3700.0,
+             "low": 3651.0, "close": 3652.0,
+             "isOpen": False, "tickVolume": 1000.0} for i in range(300)]
+        bot.atr = lambda b: 5.5 if b and b[-1]["high"] < 3660 else 13.3
+        bot._zones = lambda lv: ([(3663.67, 34)], [(3643.79, 24)])
+        bot.fib_levels = lambda lv: {"levels": []}
+
+    def test_the_four_come_back_identical(self):
+        bot.sync_pinned_plans()
+        before = [(p["id"], p["level"], tuple(p["zone"]), p.get("tf"),
+                   tuple(p["targets"]), p.get("stop")) for p in bot.PLANS]
+        self.assertEqual(len(before), 4, "the four were not armed")
+
+        bot.PLANS = ()                       # the process restarted
+        bot.PLANS = tuple(bot.load_plans())
+        after = [(p["id"], p["level"], tuple(p["zone"]), p.get("tf"),
+                  tuple(p["targets"]), p.get("stop")) for p in bot.PLANS]
+        self.assertEqual(after, before, "a restart changed the four")
+
+    def test_a_restart_does_not_re_announce(self):
+        bot.sync_pinned_plans()
+        bot.PLANS = ()
+        bot.PLANS = tuple(bot.load_plans())
+        self.assertEqual(bot.sync_pinned_plans(), {},
+                         "a restart re-announced an unchanged set")
+
+    def test_a_small_move_after_restart_stays_silent(self):
+        bot.sync_pinned_plans()
+        bot.PLANS = ()
+        bot.PLANS = tuple(bot.load_plans())
+        moved = dict(bot.read_market())
+        moved["live"] = float(moved["live"]) + 3.0
+        self.assertEqual(bot.sync_pinned_plans(moved), {},
+                         "a 3-point move after restart re-derived the four")
