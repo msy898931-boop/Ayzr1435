@@ -629,8 +629,12 @@ class PlansOnlyTest(_DbCase):
     def test_the_engine_trades_again_when_the_switch_is_off(self):
         """...and the switch actually switches: PLANS_ONLY=0 restores the desk,
         so the owner can change his mind without a code revert."""
-        saved = bot.PLANS_ONLY
+        saved = (bot.PLANS_ONLY, bot.PLAYBOOK_ONLY)
         bot.PLANS_ONLY = False
+        # The engine's OWN entry path is two switches deep now: PLANS_ONLY
+        # restores it, but PLAYBOOK_ONLY returns before reaching it. Both off is
+        # the desk the owner had before either request.
+        bot.PLAYBOOK_ONLY = False
         tg = unittest.mock.Mock()
         p = bot._sized(3000.0, "long", 2990.0)
         pc = {"plan": p, "reason": "ok", "detail": ""}
@@ -646,7 +650,7 @@ class PlansOnlyTest(_DbCase):
                  unittest.mock.patch.object(bot, "desk_is_silenced", return_value=False):
                 bot.desk_tick(tg, {bot.SEED_CHATS[0]}, {})
         finally:
-            bot.PLANS_ONLY = saved
+            bot.PLANS_ONLY, bot.PLAYBOOK_ONLY = saved
         self.assertEqual(len(bot.all_trades()), before + 1)
 
     def test_the_ladder_columns_are_migrated_onto_an_old_journal(self):
@@ -781,9 +785,14 @@ class EntryPointTest(unittest.TestCase):
         bot.backup_loop = lambda *a, **k: started.append("backup")
         bot.ayzr_plan_loop = lambda *a, **k: started.append("ayzr_plan")
         bot.AYZR_PLAN_PUSH = True
+        # PLAYBOOK_ONLY stands the push down; this test is about the WIRING, so
+        # it runs with the switch off -- the state in which the loop exists.
+        saved_pb = bot.PLAYBOOK_ONLY
+        bot.PLAYBOOK_ONLY = False
         try:
             bot.start_desk("FAKE", threading.Event())
         finally:
+            bot.PLAYBOOK_ONLY = saved_pb
             (bot.desk_loop, bot.backup_loop, bot.ayzr_plan_loop,
              bot.AYZR_PLAN_PUSH, bot._DESK_TG) = saved
         self.assertEqual(sorted(started), ["ayzr_plan", "backup", "desk"])
@@ -5530,16 +5539,20 @@ class ConfirmWatchTest(unittest.TestCase):
                   unittest.mock.patch.object(bot, "maybe_daily_analysis"),
                   unittest.mock.patch.object(bot, "maybe_open_bell"),
                   unittest.mock.patch.object(bot, "desk_is_silenced",
-                                             return_value=True),
-                  unittest.mock.patch.object(bot, "confirm_watch",
-                                             return_value=None)]
+                                             return_value=True)]
         started = list(mocks.values()) + extras
         handles = {n: p.start() for n, p in mocks.items()}
         for p in extras:
             p.start()
+        # These tests are about the WATCHES, which PLAYBOOK_ONLY stands down on
+        # purpose. Running them with the switch off exercises the retained path
+        # -- the one the switch promises to restore.
+        saved_pb = bot.PLAYBOOK_ONLY
+        bot.PLAYBOOK_ONLY = False
         try:
             bot.desk_tick(tg, {bot.SEED_CHATS[0]}, seen)
         finally:
+            bot.PLAYBOOK_ONLY = saved_pb
             for p in started:
                 p.stop()
         return handles
@@ -5597,8 +5610,11 @@ class ConfirmWatchTest(unittest.TestCase):
         sent: list[str] = []
         tg = unittest.mock.Mock()
         tg.send.side_effect = lambda c, *a, **k: sent.append(str(c))
-        saved = bot.CONFIRM_ONLY
+        saved = (bot.CONFIRM_ONLY, bot.PLAYBOOK_ONLY)
         bot.CONFIRM_ONLY = True
+        # The confirmed card is one of the streams PLAYBOOK_ONLY stands down;
+        # this test is about its AUDIENCE, so it runs with the switch off.
+        bot.PLAYBOOK_ONLY = False
         try:
             with unittest.mock.patch.object(bot, "confirm_watch",
                                             return_value="CARD"), \
@@ -5607,7 +5623,7 @@ class ConfirmWatchTest(unittest.TestCase):
                                             return_value=True):
                 bot.desk_tick(tg, allow, seen)
         finally:
-            bot.CONFIRM_ONLY = saved
+            bot.CONFIRM_ONLY, bot.PLAYBOOK_ONLY = saved
         self.assertIn("100", sent, "a guest did not get the confirmed card")
         self.assertIn("200", sent)
         self.assertIn(bot.SEED_CHATS[0], sent, "the owner missed his own card")
@@ -8332,7 +8348,7 @@ class _AutoStubCase(unittest.TestCase):
 
     _GLOBALS = ("PLANS", "read_market", "bars", "_levels", "atr",
                 "AUTO_PLANS", "AUTO_PLANS_MIN_SCORE", "save_plans",
-                "PLANS_PATH")
+                "PLANS_PATH", "PLAYBOOK_ONLY")
 
     def setUp(self) -> None:
         self._snapshot = {k: getattr(bot, k) for k in self._GLOBALS}
@@ -8344,6 +8360,12 @@ class _AutoStubCase(unittest.TestCase):
         # globals.
         self._tmp = tempfile.TemporaryDirectory()
         bot.PLANS_PATH = pathlib.Path(self._tmp.name) / "plans.json"
+        # These classes pin the LEVEL generator's refusals -- geometry, zones,
+        # ownership. That generator still exists and is still reachable, but the
+        # owner's default routes `auto_plans` to the playbook instead, so the
+        # tests run with the switch off to exercise the code they were written
+        # for. The playbook has its own tests.
+        bot.PLAYBOOK_ONLY = False
 
     def tearDown(self) -> None:
         for k, v in self._snapshot.items():
@@ -8363,7 +8385,9 @@ class AutoPlansTest(unittest.TestCase):
                 for i, c in enumerate(closes)]
 
     def _run(self, closes, live, res, sup, atr15=8.0, plans=(), keep=None):
-        saved = (bot.PLANS, bot.read_market, bot.bars, bot._levels, bot.atr)
+        saved = (bot.PLANS, bot.read_market, bot.bars, bot._levels, bot.atr,
+                 bot.PLAYBOOK_ONLY)
+        bot.PLAYBOOK_ONLY = False          # this class pins the LEVEL generator
         bot.PLANS = tuple(plans)
         bot.read_market = lambda: {"live": live, "q": {"marketState": "open"},
                                    "trends": {}, "atrs": {}, "rsis": {},
@@ -8376,7 +8400,7 @@ class AutoPlansTest(unittest.TestCase):
             return bot.auto_plans(keep=keep)
         finally:
             (bot.PLANS, bot.read_market, bot.bars, bot._levels,
-             bot.atr) = saved
+             bot.atr, bot.PLAYBOOK_ONLY) = saved
 
     def _closes(self, base, n=200):
         # A gentle zig-zag so EMA20/50/100 all exist and pivots are real.
@@ -8897,3 +8921,475 @@ class AutoPlansOwnerZoneTest(_AutoStubCase):
         self.assertTrue([p for p in got
                          if abs(float(p["level"]) - 3716.37) > self._tol()],
                         "the guard must refuse the zone, not the whole book")
+
+
+class PlaybookOnlyTest(_AutoStubCase):
+    """The owner's last word: the desk moves on section 11 of the daily analysis
+    and on nothing else.
+
+    "بدي ياهن يمشو بالصفقات والسيناريوهات تبعوت التحليل اليومي الشامل وبس، وباقي
+    الشغلات كلن ماعاد بدي ياهن". Every test here pins one half of that sentence:
+    the playbook IS the source, and the other streams are gone.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        # _AutoStubCase forces the LEVEL generator for the classes that pin it.
+        # This one pins the opposite default, so it puts the switch back on.
+        bot.PLAYBOOK_ONLY = True
+
+    def _row(self, direction="short", kind="break", level=3660.0, grade="B",
+             entry=3659.5, stop=3669.0, ladder=(3640.0, 3630.0)):
+        return {
+            "direction": direction, "kind": "بيع كسر (اختراقي)",
+            "entry": entry, "stop": stop, "target": ladder[0],
+            "basis": level, "basis_kind": kind, "grade": grade,
+            "why": ["الفريمات: 6/6 مع الهبوط", "كسر 3,660 بإغلاق"],
+            "conditions": ["إغلاق شمعة تحت 3,660 — اللمس لحاله مو كسر"],
+            "ladder": [{"level": x, "rr": 2.0} for x in ladder],
+        }
+
+    def _run(self, rows, live=3644.0, plans=(), keep=None):
+        bot.PLANS = tuple(plans)
+        bot.read_market = lambda: {"live": live, "q": {"marketState": "open"},
+                                   "trends": {}, "atrs": {}, "rsis": {},
+                                   "gap": {}}
+        bot._levels = lambda lv: ([3663.67], [3643.79])
+        bot.plan = lambda m=None: None
+        bot.bars = lambda tf, limit=300: [{"openTime": "2026-12-15T00:00:00Z",
+                                           "open": live, "high": live + 1,
+                                           "low": live - 1, "close": live,
+                                           "isOpen": False, "tickVolume": 1000}
+                                          for _ in range(40)]
+        bot.atr = lambda b: 16.0
+        bot.adx_series = lambda b: [16.0]
+        sell = [r for r in rows if r["direction"] == "short"]
+        buy = [r for r in rows if r["direction"] == "long"]
+        bot.map_analysis = lambda *a, **k: {
+            "sell": sell, "buy": buy, "scenarios": [], "bias": "هابط"}
+        return bot.playbook_plans(keep=keep)
+
+    def test_the_source_is_section_eleven_and_the_switch_is_on_by_default(self):
+        self.assertTrue(bot.PLAYBOOK_ONLY, "the owner's default must hold")
+        plans = self._run([self._row()])
+        self.assertEqual(len(plans), 1)
+        self.assertEqual(plans[0]["level"], 3660.0)
+        self.assertEqual(plans[0]["direction"], "short")
+        self.assertEqual(plans[0]["kind"], "break")
+
+    def test_the_armed_plan_carries_the_playbooks_own_stop_and_ladder(self):
+        """Nothing is re-derived: the scenario the desk watches must be the
+        trade section 11 printed, stop and rungs included."""
+        plans = self._run([self._row(stop=3669.0, ladder=(3640.0, 3630.0))])
+        p = plans[0]
+        self.assertEqual(p["stop"], 3669.0)
+        self.assertEqual(p["targets"], [3640.0, 3630.0])
+
+    def test_the_reason_and_the_condition_travel_with_the_plan(self):
+        """The owner asked for "السبب والشرط" -- so the armed scenario must be
+        able to answer both without a second read."""
+        plans = self._run([self._row()])
+        why = plans[0]["why"]
+        self.assertIn("6/6 مع الهبوط", why)
+        self.assertIn("الشرط", why)
+        self.assertIn("اللمس لحاله مو كسر", why)
+
+    def test_a_c_grade_row_is_printed_but_never_armed(self):
+        """A C is the frames against the idea. Section 11 still prints it, but
+        arming it would trade against the desk's own read."""
+        plans = self._run([self._row(grade="C")])
+        self.assertEqual(plans, [])
+
+    def test_a_market_row_is_skipped_because_it_names_no_level(self):
+        """`plans_watch` fires on a bar closing through a LEVEL. A "بالسعر
+        الحالي" row has none, so it could only fire instantly or never."""
+        row = self._row()
+        row["basis"] = None
+        row["basis_kind"] = "market"
+        self.assertEqual(self._run([row]), [])
+
+    def test_a_level_the_price_already_sits_on_is_not_armed(self):
+        self.assertEqual(self._run([self._row(level=3644.0, entry=3643.5)]), [])
+
+    def test_one_zone_never_arms_two_opposing_scenarios(self):
+        """A break-long and a reject-short at one price are one decision stated
+        twice; whichever fires first makes the other immediately wrong."""
+        rows = [self._row(direction="short", kind="reject", level=3660.0),
+                self._row(direction="long", kind="break", level=3661.0,
+                          entry=3661.5, stop=3652.0, ladder=(3680.0, 3690.0))]
+        plans = self._run(rows)
+        self.assertLessEqual(len([p for p in plans
+                                  if abs(p["level"] - 3660.5) <= 6.4]), 1)
+
+    def test_the_owners_own_zone_is_never_duplicated(self):
+        owned = {"id": "mine", "kind": "break", "level": 3660.0,
+                 "direction": "short", "targets": [3640.0],
+                 "label": "", "conf": "", "size": "", "why": ""}
+        self.assertEqual(self._run([self._row()], plans=[owned]), [])
+
+    def test_the_cap_limits_how_many_arm(self):
+        rows = [self._row(level=3660.0), self._row(level=3700.0,
+                                                   entry=3699.5, stop=3709.0,
+                                                   ladder=(3680.0, 3670.0))]
+        self.assertEqual(len(self._run(rows, keep=1)), 1)
+
+    def test_a_read_failure_returns_nothing_and_never_raises(self):
+        bot.read_market = lambda: (_ for _ in ()).throw(RuntimeError("feed"))
+        self.assertEqual(bot.playbook_plans(), [])
+
+    def test_the_generator_is_off_when_the_switch_is_off(self):
+        bot.AUTO_PLANS = False
+        try:
+            self.assertEqual(self._run([self._row()]), [])
+        finally:
+            bot.AUTO_PLANS = True
+
+    def test_auto_plans_routes_to_the_playbook_by_default(self):
+        """The dispatcher is the one place the source is chosen, so a caller
+        that asks for "the desk's scenarios" gets section 11 without knowing."""
+        self.assertTrue(bot.PLAYBOOK_ONLY)
+        bot.PLANS = ()
+        bot.read_market = lambda: {"live": 3644.0, "q": {"marketState": "open"},
+                                   "trends": {}, "atrs": {}, "rsis": {},
+                                   "gap": {}}
+        bot._levels = lambda lv: ([3663.67], [3643.79])
+        bot.plan = lambda m=None: None
+        bot.bars = lambda tf, limit=300: [{"openTime": "2026-12-15T00:00:00Z",
+                                           "open": 3644.0, "high": 3645.0,
+                                           "low": 3643.0, "close": 3644.0,
+                                           "isOpen": False, "tickVolume": 1000}
+                                          for _ in range(40)]
+        bot.atr = lambda b: 16.0
+        bot.adx_series = lambda b: [16.0]
+        bot.map_analysis = lambda *a, **k: {
+            "sell": [self._row()], "buy": [], "scenarios": [], "bias": "هابط"}
+        got = bot.auto_plans()
+        self.assertEqual([p["level"] for p in got], [3660.0])
+        self.assertTrue(all(p["id"].startswith(bot.AUTO_ID_PREFIX) for p in got))
+
+
+class PlaybookOnlyStreamsTest(unittest.TestCase):
+    """...and every other stream stands down, while the daily analysis stays."""
+
+    def _tick(self, seen=None):
+        """Run one desk_tick with the playbook default, and report which of the
+        retired streams were even CONSULTED."""
+        tg = unittest.mock.Mock()
+        retired = ("support_watch", "levels_watch", "gate_watch", "trend_watch",
+                   "entry_watch", "news_watch", "news_prep_watch",
+                   "news_result_watch", "watch_points_watch", "confirm_watch")
+        mocks = {n: unittest.mock.patch.object(bot, n, return_value="NOTE")
+                 for n in retired}
+        # The kill switch stays OFF here: a silenced desk returns before the
+        # book is settled, and this helper asks what the playbook path RUNS.
+        extras = {"grade": unittest.mock.patch.object(bot, "grade",
+                                                      return_value=0),
+                  "maybe_daily_report": unittest.mock.patch.object(
+                      bot, "maybe_daily_report"),
+                  "maybe_daily_analysis": unittest.mock.patch.object(
+                      bot, "maybe_daily_analysis"),
+                  "maybe_open_bell": unittest.mock.patch.object(
+                      bot, "maybe_open_bell"),
+                  "desk_is_silenced": unittest.mock.patch.object(
+                      bot, "desk_is_silenced", return_value=False)}
+        started = list(mocks.values()) + list(extras.values())
+        handles = {n: p.start() for n, p in mocks.items()}
+        handles.update({n: p.start() for n, p in extras.items()})
+        saved = bot.PLAYBOOK_ONLY
+        bot.PLAYBOOK_ONLY = True
+        try:
+            # NOT `seen or {}`: an EMPTY dict is falsy, so that would hand the
+            # desk a throwaway and the latches would vanish with it.
+            bot.desk_tick(tg, {bot.SEED_CHATS[0]},
+                          {} if seen is None else seen)
+        finally:
+            bot.PLAYBOOK_ONLY = saved
+            for p in started:
+                p.stop()
+        handles["_tg"] = tg
+        return handles
+
+    def test_every_retired_stream_is_never_consulted(self):
+        m = self._tick()
+        for name in ("support_watch", "levels_watch", "gate_watch",
+                     "trend_watch", "entry_watch", "news_watch",
+                     "news_prep_watch", "news_result_watch",
+                     "watch_points_watch", "confirm_watch"):
+            m[name].assert_not_called()
+
+    def test_the_day_record_and_the_open_bell_stand_down(self):
+        m = self._tick()
+        m["maybe_daily_report"].assert_not_called()
+        m["maybe_open_bell"].assert_not_called()
+
+    def test_the_daily_analysis_is_the_one_thing_that_still_goes_out(self):
+        """It is the SOURCE -- section 11 is what arms every scenario. Silencing
+        it would silence the desk's only input."""
+        m = self._tick()
+        m["maybe_daily_analysis"].assert_called()
+
+    def test_a_held_position_still_reports_its_own_close(self):
+        """The kill switch silences the DESK, not the book. A stop that lands is
+        money, and the owner must hear it."""
+        tid = bot.add_trade("long", 4000, 3991, 4020, bot.LOT, note="t")
+        seen: dict = {}
+        m = self._tick(seen)                      # boot: records, silent
+        self.assertEqual(seen.get(tid), "open")
+        bot._settle(tid, "stop", 3991.0, -1.0)
+        tg = m["_tg"]
+        tg.reset_mock()
+        m2 = self._tick(seen)
+        sent = " ".join(str(c.args[1]) for c in m2["_tg"].send.call_args_list)
+        self.assertIn(f"#{tid}", sent, "a close went silent")
+
+    def test_the_fast_watch_and_the_plan_push_are_not_started(self):
+        import threading
+        started = []
+        saved = (bot.desk_loop, bot.backup_loop, bot.live_watch_loop,
+                 bot.ayzr_plan_loop, bot.AYZR_PLAN_PUSH, bot.PLANS,
+                 bot._DESK_TG, bot.PLAYBOOK_ONLY)
+        bot.desk_loop = lambda *a, **k: started.append("desk")
+        bot.backup_loop = lambda *a, **k: started.append("backup")
+        bot.live_watch_loop = lambda *a, **k: started.append("live_watch")
+        bot.ayzr_plan_loop = lambda *a, **k: started.append("ayzr_plan")
+        bot.AYZR_PLAN_PUSH = True
+        bot.PLANS = ({"id": "x", "kind": "break", "level": 1.0,
+                      "direction": "long", "targets": [], "label": "",
+                      "conf": "", "size": "", "why": ""},)
+        bot.PLAYBOOK_ONLY = True
+        try:
+            bot.start_desk("FAKE", threading.Event())
+        finally:
+            (bot.desk_loop, bot.backup_loop, bot.live_watch_loop,
+             bot.ayzr_plan_loop, bot.AYZR_PLAN_PUSH, bot.PLANS,
+             bot._DESK_TG, bot.PLAYBOOK_ONLY) = saved
+        self.assertEqual(sorted(started), ["backup", "desk"])
+
+
+class PlaybookBecomesTradeTest(_AutoStubCase):
+    """The whole promise, end to end: a section-11 row ARMS, the market FIRES
+    it, and it becomes a journaled trade with the playbook's own stop and
+    ladder -- "بياخد صفقة منو وبسجلها وبراقبها".
+
+    Each test here drives real code (`playbook_plans` -> `plans_watch` ->
+    `_take_plan`); nothing about the decision is stubbed.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        bot.PLAYBOOK_ONLY = True
+        bot.PLANS_ALERT_ONLY = False      # the owner asked for real trades
+        bot.PLANS = ()
+        self._live = 3700.0
+
+    def _market(self, live=None):
+        live = self._live if live is None else live
+        return {"live": live, "q": {"marketState": "open"}, "trends": {},
+                "atrs": {}, "rsis": {}, "gap": {}}
+
+    def _row(self, **kw):
+        row = {"direction": "short", "kind": "بيع كسر (اختراقي)",
+               "entry": 3694.0, "stop": 3706.0, "target": 3660.0,
+               "basis": 3695.0, "basis_kind": "break", "grade": "A",
+               "why": ["الفريمات: 6/6 مع الهبوط"],
+               "conditions": ["إغلاق شمعة تحت 3,695"],
+               "ladder": [{"level": 3660.0, "rr": 3.0},
+                          {"level": 3640.0, "rr": 4.6}]}
+        row.update(kw)
+        return row
+
+    def _arm(self, rows, live=None):
+        live = self._live if live is None else live
+        bot.read_market = lambda: self._market(live)
+        bot._levels = lambda lv: ([3705.0], [3695.0])
+        bot.plan = lambda m=None: None
+        bot.atr = lambda b: 12.0
+        bot.adx_series = lambda b: [22.0]
+        sell = [r for r in rows if r["direction"] == "short"]
+        buy = [r for r in rows if r["direction"] == "long"]
+        bot.map_analysis = lambda *a, **k: {"sell": sell, "buy": buy,
+                                            "scenarios": [], "bias": "هابط"}
+        armed = bot.playbook_plans()
+        bot.PLANS = tuple(armed)
+        bot.save_plans(list(armed))
+        return armed
+
+    def _bars(self, closes):
+        out = []
+        for c in closes:
+            out.append({"openTime": "2026-12-15T00:00:00Z", "open": c,
+                        "high": c + 1.0, "low": c - 1.0, "close": c,
+                        "isOpen": False, "tickVolume": 900})
+        return out
+
+    def test_an_armed_playbook_row_fires_and_is_journaled(self):
+        armed = self._arm([self._row()])
+        self.assertEqual(len(armed), 1, "the row did not arm")
+        # A bar CLOSES through the level: the break the row named.
+        bot.bars = lambda tf, limit=300: self._bars(
+            [3700.0, 3699.0, 3690.0])
+        fired = bot.plans_watch({})
+        self.assertIsNotNone(fired, "the scenario did not fire")
+        self.assertEqual(fired["plan"]["id"], armed[0]["id"])
+        before = len(bot.all_trades())
+        tg = unittest.mock.Mock()
+        bot._take_plan(tg, {bot.SEED_CHATS[0]}, fired)
+        self.assertEqual(len(bot.all_trades()), before + 1,
+                         "a fired scenario opened no trade")
+
+    def test_the_journaled_trade_carries_the_playbooks_own_stop(self):
+        """Not the desk's $8-12 window: the stop section 11 printed. The trade
+        is only valid while the thesis it bet on holds."""
+        self._arm([self._row(stop=3706.0)])
+        bot.bars = lambda tf, limit=300: self._bars([3700.0, 3699.0, 3690.0])
+        fired = bot.plans_watch({})
+        tg = unittest.mock.Mock()
+        bot._take_plan(tg, {bot.SEED_CHATS[0]}, fired)
+        t = bot.all_trades()[-1]
+        self.assertEqual(t["stop"], 3706.0,
+                         "the playbook's stop was replaced by the engine's")
+
+    def test_the_journaled_trade_carries_the_playbooks_own_ladder(self):
+        self._arm([self._row(ladder=[{"level": 3660.0, "rr": 3.0},
+                                     {"level": 3640.0, "rr": 4.6}])])
+        bot.bars = lambda tf, limit=300: self._bars([3700.0, 3699.0, 3690.0])
+        fired = bot.plans_watch({})
+        tg = unittest.mock.Mock()
+        bot._take_plan(tg, {bot.SEED_CHATS[0]}, fired)
+        t = bot.all_trades()[-1]
+        self.assertEqual(bot._ladder_of(t), [3660.0, 3640.0],
+                         "the playbook's ladder did not reach the journal")
+
+    def test_the_trade_is_then_monitored_like_any_other(self):
+        """`grade()` settles it and `trade_watch` narrates it -- the owner said
+        "وبراقبها", so it must not be a row that nothing watches."""
+        self._arm([self._row()])
+        bot.bars = lambda tf, limit=300: self._bars([3700.0, 3699.0, 3690.0])
+        fired = bot.plans_watch({})
+        tg = unittest.mock.Mock()
+        bot._take_plan(tg, {bot.SEED_CHATS[0]}, fired)
+        t = bot.all_trades()[-1]
+        self.assertEqual(t["status"], "open")
+        self.assertEqual(t["direction"], "short")
+
+    def test_alert_only_announces_the_same_numbers_and_opens_nothing(self):
+        """The other half of his instruction: "بس ينبهني ويقلي اذا السيناريو
+        تحقق شرطو". Same entry, stop and ladder -- no position."""
+        bot.PLANS_ALERT_ONLY = True
+        self._arm([self._row()])
+        bot.bars = lambda tf, limit=300: self._bars([3700.0, 3699.0, 3690.0])
+        fired = bot.plans_watch({})
+        before = len(bot.all_trades())
+        tg = unittest.mock.Mock()
+        bot._take_plan(tg, {bot.SEED_CHATS[0]}, fired)
+        self.assertEqual(len(bot.all_trades()), before,
+                         "alert-only opened a trade")
+        self.assertTrue(tg.send.called, "alert-only said nothing")
+        sent = " ".join(str(c.args[1]) for c in tg.send.call_args_list)
+        self.assertIn("3,706", sent, "the card did not carry the playbook stop")
+
+    def test_a_c_grade_row_never_reaches_the_journal(self):
+        """The gate has to hold at the SOURCE, not merely at the card."""
+        self._arm([self._row(grade="C")])
+        self.assertEqual(bot.PLANS, ())
+        bot.bars = lambda tf, limit=300: self._bars([3700.0, 3699.0, 3690.0])
+        self.assertIsNone(bot.plans_watch({}))
+
+    def test_a_row_whose_condition_never_comes_never_trades(self):
+        """Price closes the WRONG way through the level: a break-short needs a
+        close BELOW it. Nothing may fire on a touch alone."""
+        self._arm([self._row()])
+        bot.bars = lambda tf, limit=300: self._bars(
+            [3700.0, 3701.0, 3707.0])
+        self.assertIsNone(bot.plans_watch({}))
+
+
+class PlaybookSourceSwitchTest(unittest.TestCase):
+    """When the SOURCE of the desk's scenarios changes, the old rows must go.
+
+    This is the bug the live file proved: three `auto-` scenarios written by the
+    retired level generator were still armed, one of them sat on 3,663.67 and
+    vetoed the playbook row that shared the level -- the fresh read came back
+    empty, an empty read leaves the old rows in place, so the desk armed nothing
+    and never would again.
+    """
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self._saved = (bot.PLANS_PATH, bot.AUTO_PLANS, bot.PLAYBOOK_ONLY)
+        bot.PLANS_PATH = pathlib.Path(self._tmp.name) / "plans.json"
+        bot.AUTO_PLANS = True
+        bot.PLAYBOOK_ONLY = True
+
+    def tearDown(self) -> None:
+        bot.PLANS_PATH, bot.AUTO_PLANS, bot.PLAYBOOK_ONLY = self._saved
+        self._tmp.cleanup()
+
+    def _plan(self, pid, src=None, level=3600.0):
+        p = {"id": pid, "kind": "break", "level": level, "direction": "short",
+             "targets": [3580.0], "label": "", "conf": "", "size": "", "why": ""}
+        if src:
+            p["src"] = src
+        return p
+
+    def test_a_stale_level_generator_row_is_dropped(self):
+        bot.save_plans([self._plan("auto-break-short-3600.0", src="levels")])
+        got = [p["id"] for p in bot.load_plans()]
+        self.assertEqual(got, [], "a retired generator's scenario stayed armed")
+
+    def test_an_untagged_auto_row_is_dropped(self):
+        """The live file's exact shape: an `auto-` id with no source tag, from
+        before the tag existed. The owner never writes that prefix."""
+        bot.save_plans([self._plan("auto-break-long-3663.67")])
+        self.assertEqual([p["id"] for p in bot.load_plans()], [])
+
+    def test_the_owners_own_rows_always_survive(self):
+        bot.save_plans([self._plan("A"), self._plan("B", level=3620.0)])
+        self.assertEqual(sorted(p["id"] for p in bot.load_plans()), ["A", "B"])
+
+    def test_a_playbook_row_survives_a_round_trip(self):
+        bot.save_plans([self._plan("auto-reject-short-3663.67",
+                                   src="playbook")])
+        got = bot.load_plans()
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["src"], "playbook",
+                         "the source tag was lost through the file")
+
+    def test_the_tag_survives_json_parsing(self):
+        raw = json.dumps([self._plan("auto-x", src="playbook")])
+        got = bot._parse_plans(raw)
+        self.assertEqual(got[0]["src"], "playbook")
+
+    def test_a_stale_row_can_no_longer_veto_the_fresh_read(self):
+        """The deadlock itself, pinned: an old auto-plan on the same level must
+        not stop the playbook from arming it."""
+        owned = [self._plan("A", level=3500.0)]
+        stale = self._plan("auto-break-long-3663.67", src="levels",
+                           level=3663.67)
+        bot.save_plans(owned + [stale])
+        bot.PLANS = bot.load_plans()
+        self.assertEqual([p["id"] for p in bot.PLANS], ["A"],
+                         "the stale row survived the load")
+        bot.read_market = lambda: {"live": 3642.5,
+                                   "q": {"marketState": "open"},
+                                   "trends": {}, "atrs": {}, "rsis": {},
+                                   "gap": {}}
+        bot._levels = lambda lv: ([3663.67], [3641.42])
+        bot.plan = lambda m=None: None
+        bot.bars = lambda tf, limit=300: [{"openTime": "2026-12-15T00:00:00Z",
+                                           "open": 3642.5, "high": 3644.0,
+                                           "low": 3641.0, "close": 3642.5,
+                                           "isOpen": False, "tickVolume": 800}
+                                          for _ in range(40)]
+        bot.atr = lambda b: 16.0
+        bot.adx_series = lambda b: [18.0]
+        bot.map_analysis = lambda *a, **k: {
+            "sell": [{"direction": "short", "kind": "بيع ارتداد",
+                      "entry": 3663.67, "stop": 3672.67, "target": 3643.87,
+                      "basis": 3663.67, "basis_kind": "reject", "grade": "B",
+                      "why": ["6/6 مع الهبوط"], "conditions": ["يرفض 3,663"],
+                      "ladder": [{"level": 3643.87, "rr": 2.0}]}],
+            "buy": [], "scenarios": [], "bias": "هابط"}
+        got = bot.playbook_plans()
+        self.assertEqual([p["level"] for p in got], [3663.67],
+                         "the stale row still vetoed the playbook")

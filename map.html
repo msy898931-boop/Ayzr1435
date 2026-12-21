@@ -173,7 +173,7 @@
 
   <div id="honesty"></div>
 
-  <h2 id="armed">🎯 السيناريوهات المسلّحة — اللي أنا نصّبتها</h2>
+  <h2 id="armed">🎯 السيناريوهات المسلّحة — اللي البوت بيراقبها</h2>
   <div id="armed-box" class="muted">—</div>
 
   <h2 id="levels">🗺️ خريطة المستويات</h2>
@@ -420,15 +420,18 @@ function render(d){
   // page must show them or the setups he installed would be invisible here.
   const armed = d.armed || [];
   document.getElementById("armed-box").innerHTML = armed.length
-    ? `<div class="muted" style="margin-bottom:8px">البوت بيراقب هدول وبيبعت لحظة ما ينطلقو.</div>` +
+    ? `<div class="muted" style="margin-bottom:8px">هدول السيناريوهات اللي البوت شغّال عليها — كل واحد من التحليل اليومي، وفيه السبب والشرط. بيبعت لحظة ما ينطلق.</div>` +
       armed.map(p=>{
         const isLong = p.direction === "long";
         const kindTxt = p.kind === "break" ? "كسر بإغلاق" : "فيتل وارتجاع";
+        const src = p.auto ? "من سيناريوهات التحليل" : "من عندك";
         return `<div class="sc ${isLong?'long':'short'}" style="margin-bottom:10px">
           <h3>${p.n}. ${isLong?"🟢 شراء":"🔴 بيع"} · ${kindTxt} عند ${F(p.level)}</h3>
+          <div class="kv muted">${src}${p.conf?` · الدرجة ${esc(p.conf)}`:""}${p.size?` · الحجم ${esc(p.size)}`:""}</div>
           ${p.label?`<div class="kv muted">${esc(p.label)}</div>`:""}
           ${(p.targets&&p.targets.length)?`<div class="kv"><b>🎯 الأهداف:</b> ${p.targets.map(F).join(" ← ")}</div>`:""}
-          ${(p.conf||p.size)?`<div class="kv muted">${[p.conf?`الثقة ${esc(p.conf)}`:"",p.size?`الحجم ${esc(p.size)}`:""].filter(Boolean).join(" · ")}</div>`:""}
+          ${p.stop?`<div class="kv"><b>🛑 الوقف:</b> ${F(p.stop)}</div>`:""}
+          ${p.why?`<div class="kv muted"><b>السبب:</b> ${esc(p.why)}</div>`:""}
         </div>`;
       }).join("")
     : `<div class="muted">ما في ولا سيناريو مسلّح هلّق.</div>`;

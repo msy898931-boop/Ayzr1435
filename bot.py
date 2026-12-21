@@ -291,6 +291,28 @@ PLANS_ONLY = os.environ.get("DESK_PLANS_ONLY", "1").strip().lower() not in \
 # auto-taking without a revert.
 PLANS_ALERT_ONLY = os.environ.get("DESK_PLANS_ALERT_ONLY", "1").strip().lower() \
     not in ("0", "off", "no", "false")
+# PLAYBOOK-ONLY. The owner's final word on the WHOLE desk: "بدي ياهن يمشو
+# بالصفقات والسيناريوهات تبعوت التحليل اليومي الشامل وبس، وباقي الشغلات كلن
+# ماعاد بدي ياهن". So the section-11 playbook -- WHEN to buy, WHEN to sell,
+# each with its reason and its condition -- is the only thing that arms a
+# scenario, and every other stream stands down: the level watches, the confirmed
+# break, the watch points, the gate and trend flips, the entry approach, the
+# news, the in-trade warnings, the day's record and the open bell.
+#
+# The DAILY ANALYSIS IS NOT TOUCHED. It is the source, not a consumer: it keeps
+# its thirteen sections and keeps going out twice a day, because that read is
+# the one thing the owner said is right.
+#
+# A switch and not a deletion, like PLANS_ONLY: DESK_PLAYBOOK_ONLY=0 restores
+# every stream and the old level-scored generator, without a code revert.
+PLAYBOOK_ONLY = os.environ.get("DESK_PLAYBOOK_ONLY", "1").strip().lower() not in \
+    ("0", "off", "no", "false")
+# The grades the desk will ARM. `_trade_brief`'s grade answers "take it?", and
+# it is deliberately harsh: C means the frames are against the idea. Section 11
+# still PRINTS a C setup with its condition -- that is information -- but arming
+# a counter-trend C is exactly how a desk becomes a noise machine, and the owner
+# asked for "احترافي وبسيط".
+PLAYBOOK_GRADES = ("A", "B")
 # The rest gap: after a trade CLOSES (a win or a loss), the desk waits this many
 # minutes before it may open the next one. The owner asked for it once -- a fresh
 # signal one second after a stop is usually the SAME move taken again. He has
@@ -496,6 +518,13 @@ def _parse_plans(spec: str) -> tuple[dict, ...]:
             # Absent (the normal case) the window still decides.
             **({"stop": float(p["stop"])}
                if p.get("stop") is not None else {}),
+            # WHICH generator wrote this row. The source can change under a
+            # saved file (the desk moved from level-scored plans to the
+            # playbook), and a row from the retired generator is not a scenario
+            # the owner has seen in the current analysis -- it must not keep
+            # trading just because it was armed yesterday. `_drop_auto` uses
+            # this to purge the mismatch.
+            **({"src": str(p["src"])} if p.get("src") else {}),
             # Provenance survives a reload: a level the desk moved on its own
             # must still say so after a restart, or the owner finds a number he
             # never wrote with nothing to explain it.
@@ -574,9 +603,17 @@ def _drop_auto(plans) -> tuple[dict, ...]:
     Render: the container has no disk, so every restart re-seeds `plans` from the
     pinned Telegram backup and a write-time-only filter would hand them back.
     """
-    if AUTO_PLANS:
-        return tuple(plans)
-    return tuple(p for p in plans if not _is_auto(p))
+    if not AUTO_PLANS:
+        return tuple(p for p in plans if not _is_auto(p))
+    # A generated row is only valid while the generator that wrote it is the one
+    # running. The owner never writes an `auto-` id, so an auto row with NO
+    # source tag is provably an old generated row -- from before the desk moved
+    # to the playbook -- and it names a level the current analysis does not
+    # print. Watching it would trade a scenario the owner cannot see on his page,
+    # so it is dropped here rather than left armed until the next refresh.
+    want = "playbook" if PLAYBOOK_ONLY else "levels"
+    return tuple(p for p in plans
+                 if not _is_auto(p) or p.get("src") == want)
 
 
 def load_plans() -> tuple[dict, ...]:
@@ -4949,7 +4986,13 @@ def map_payload() -> dict:
         armed = [{"n": i, "direction": pl["direction"], "kind": pl["kind"],
                   "level": pl["level"], "label": pl.get("label") or "",
                   "targets": list(pl.get("targets") or []),
-                  "conf": pl.get("conf") or "", "size": pl.get("size") or ""}
+                  "stop": pl.get("stop"),
+                  "conf": pl.get("conf") or "", "size": pl.get("size") or "",
+                  "why": pl.get("why") or "",
+                  # WHOSE scenario it is. Under PLAYBOOK_ONLY every armed plan
+                  # comes from section 11, and the page says so -- the owner must
+                  # be able to tell the desk's reading from his own hand.
+                  "auto": bool(pl.get("auto"))}
                  for i, pl in enumerate(PLANS, 1)]
 
     # The strongest place to buy and to sell, from 15m + 4h + 1d. Built once
@@ -11961,11 +12004,145 @@ def _auto_plan_for(level: float, kind: str, direction: str,
                  f"{'فوق' if direction == 'long' else 'تحت'} {num(level)}",
         "conf": "", "size": "",
         "why": "",                        # filled by the caller, which has the score
-        "auto": True,
+        "auto": True, "src": "levels",
     }
 
 
-def auto_plans(m: dict | None = None, keep: int | None = None) -> list[dict]:
+def _playbook_plan(row: dict, level: float, kind: str) -> dict | None:
+    """One section-11 row as an armed scenario, or None when it cannot be armed.
+
+    The row already carries everything a plan needs -- the level it fires at,
+    the side, the playbook's own stop, and its ladder -- so nothing is re-derived
+    here: the scenario the desk watches and the line the owner reads are the same
+    trade. `stop` rides along so the playbook's thesis stop survives the trip
+    through `save_plans`/`_parse_plans`, which keep that field.
+    """
+    direction = row.get("direction")
+    if direction not in ("long", "short"):
+        return None
+    d = 1 if direction == "long" else -1
+    entry = float(row.get("entry") or level)
+    rungs = [float(r["level"]) for r in (row.get("ladder") or [])
+             if r.get("level") is not None]
+    if not rungs and row.get("target") is not None:
+        rungs = [float(row["target"])]
+    # A rung behind the entry is history, not a target -- the same rule
+    # `_plan_rungs` applies when the scenario fires.
+    ahead = sorted((r for r in rungs if (r - entry) * d > 0),
+                   key=lambda x: (x - entry) * d)
+    if not ahead:
+        return None
+    why = list(row.get("why") or [])[:2]
+    conds = list(row.get("conditions") or [])
+    if conds:
+        why.append(f"الشرط: {conds[0]}")
+    out = {
+        "id": f"{AUTO_ID_PREFIX}{kind}-{direction}-{round(level, 2)}",
+        "kind": kind, "level": round(level, 2), "direction": direction,
+        "targets": [round(x, 2) for x in ahead],
+        "label": (f"{'كسر' if kind == 'break' else 'ارتداد'} "
+                  f"{'فوق' if direction == 'long' else 'تحت'} {num(level)}"),
+        "conf": str(row.get("grade") or ""), "size": "",
+        "why": " · ".join(why), "auto": True, "src": "playbook",
+    }
+    if row.get("stop") is not None:
+        out["stop"] = round(float(row["stop"]), 2)
+    return out
+
+
+def playbook_plans(m: dict | None = None, keep: int | None = None) -> list[dict]:
+    """Arm the section-11 playbook -- and nothing else.
+
+    The owner's final word: the daily analysis's playbook is the ONE source of
+    scenarios and trades, "وحط السبب والشرط". So this generator invents no level
+    and scores none: it reads the SAME rows the report prints (`map_analysis`),
+    so the scenario the desk watches and the line the owner reads cannot
+    disagree -- the rule the map already follows for zones.
+
+    A row is armable only when it names a LEVEL EVENT: `basis` plus a
+    `basis_kind` of break or reject. A "market" row ("بالسعر الحالي") is skipped
+    on purpose -- `plans_watch` fires on a bar closing through a LEVEL, so a
+    scenario with no level would either fire instantly or never.
+
+    The grade gate is the playbook's OWN verdict: only A and B arm. A C row is a
+    setup with the frames against it; section 11 still PRINTS it with its
+    condition, because that is information, but arming it is how a desk starts
+    trading against its own read.
+
+    Every refusal the level generator learned still applies, because they are
+    properties of a PLAN and not of its source: one scenario per zone, never two
+    opposing bets at one price, never inside the owner's own zone, and the cap.
+    Returns [] on any read failure -- a generator must never kill the desk.
+    """
+    if not AUTO_PLANS:
+        return []
+    try:
+        m = m or read_market()
+    except Exception:  # noqa: BLE001 - a generator must never kill the desk
+        return []
+    live = float((m or {}).get("live") or 0)
+    if live <= 0:
+        return []
+    try:
+        res, sup = _levels(live)
+    except Exception:  # noqa: BLE001 - a generator must never kill the desk
+        return []
+    p = None
+    with suppress(Exception):
+        p = plan(m)
+    adx_v = None
+    atr15 = None
+    with suppress(Exception):
+        b15 = closed(bars(CONFIRM_TF, 300), CONFIRM_TF)
+        adx_v = adx_series(b15)[-1] if b15 else None
+        atr15 = atr(b15)
+    a = None
+    with suppress(Exception):
+        a = map_analysis(m, live, res, sup, p, adx_v)
+    if not a:
+        return []
+    tol = 1.0
+    with suppress(Exception):
+        tol = max(1.0, (atr(bars("1h", 300)) or 1.0) * 0.25)
+    conflict_tol = max(PLAN_EPS_PTS, tol, atr15 or 0.0)
+    cap = AUTO_PLANS_MAX if keep is None else keep
+    taken = [float(x["level"]) for x in PLANS if not _is_auto(x)]
+
+    out: list[dict] = []
+    for row in list(a.get("sell") or []) + list(a.get("buy") or []):
+        if len(out) >= cap:
+            break
+        level, kind = row.get("basis"), row.get("basis_kind")
+        if level is None or kind not in ("break", "reject"):
+            continue
+        level = float(level)
+        if row.get("grade") not in PLAYBOOK_GRADES:
+            continue
+        if abs(level - live) <= PLAN_EPS_PTS:
+            continue                     # the event already happened
+        if any(abs(level - t) <= conflict_tol for t in taken):
+            continue                     # the owner already watches this zone
+        if any(abs(level - float(o["level"])) <= conflict_tol for o in out):
+            continue                     # one zone, one scenario
+        cand = _playbook_plan(row, level, kind)
+        if cand is None:
+            continue
+        # Only the OWNER's scenarios and this generation's own output may
+        # refuse a candidate. The desk's PREVIOUS scenarios must not: they are
+        # about to be replaced by this read, so letting them veto it is a
+        # deadlock -- after the source changed, a stale auto-plan sitting on a
+        # level blocked the playbook row that shared it, the fresh read came
+        # back empty, and an empty read leaves the stale plans in place
+        # (`refresh_auto_plans` returns early), so nothing ever armed again.
+        if _plan_taken_by(cand, [x for x in PLANS if not _is_auto(x)] + out,
+                          level, conflict_tol):
+            continue                     # a buy and a sell at one price
+        out.append(cand)
+        taken.append(level)
+    return out[:cap]
+
+
+def _level_plans(m: dict | None = None, keep: int | None = None) -> list[dict]:
     """Decide the desk's OWN scenarios from the tape, or none at all.
 
     The owner asked for this in his words: "خلي البوت يقرر بدالي ويحط
@@ -12099,6 +12276,20 @@ def auto_plans(m: dict | None = None, keep: int | None = None) -> list[dict]:
     out.sort(key=lambda p: (-_level_score(float(p["level"]), b, tol, emas)["score"],
                             abs(float(p["level"]) - live)))
     return out[:cap]
+
+
+def auto_plans(m: dict | None = None, keep: int | None = None) -> list[dict]:
+    """The desk's own scenarios, from the ONE source the owner named.
+
+    With PLAYBOOK_ONLY (the default) the source is section 11 of the daily
+    analysis -- when to buy, when to sell, with the reason and the condition --
+    and nothing else arms a scenario. Without it, the old level-scored generator
+    runs, so the switch still means what it says and no code has to be reverted
+    to get the previous desk back.
+    """
+    if PLAYBOOK_ONLY:
+        return playbook_plans(m, keep)
+    return _level_plans(m, keep)
 
 
 def refresh_auto_plans(m: dict | None = None) -> list[dict]:
@@ -12770,6 +12961,83 @@ def _pending_note(p: dict, limit: float) -> str:
             f"إذا ما رجع خلال {PULLBACK_WINDOW} شمعة، بلغي الأمر.</i>")
 
 
+def _settle_and_narrate(tg: Telegram, allow: set[str], seen: dict) -> None:
+    """Announce the book's own closures and the in-trade warnings.
+
+    Shared by both paths so a held position never goes quiet: under PLAYBOOK_ONLY
+    everything else stands down, but a stop or a target that lands is still an
+    event the owner is holding money against.
+    """
+    for t in all_trades():
+        st = t["status"]
+        was = seen.get(t["id"])
+        if was is None:
+            # A trade we have never seen: it predates this run (restored from
+            # the pinned journal) or was opened outside this loop. Record its
+            # status and stay SILENT -- a restart must not replay the whole book
+            # as fresh closures. A trade still OPEN at boot is recorded "open",
+            # so the close that happens AFTER boot is still announced. This is
+            # the same "first look is an observation, not an event" rule the
+            # other watches use; the old default of "open" made every restored
+            # closed trade look like it had just closed.
+            seen[t["id"]] = st
+            continue
+        if st != was:
+            seen[t["id"]] = st
+            # Every non-manual closure (the desk's own stop or target) is
+            # announced here. A MANUAL close is announced by `close_trade`
+            # itself, from whichever surface triggered it -- the chat button or
+            # the web panel -- so it is skipped here and nowhere else. The old
+            # rule skipped manual closes on the assumption that the button had
+            # already sent the card, which left a close from the page silent.
+            if st != "open" and t["result"] != "manual":
+                for c in _public_chats(allow):
+                    tg.send(c, _close_card(t))
+                # The desk's OWN stop/target close is a phone event too. The
+                # manual path rings through `announce_close`; this branch is the
+                # one that never did, so a trade that ended by itself was silent
+                # on every phone even though the audience got the card.
+                _note_event("close", f"انحسمت الصفقة #{t['id']}",
+                            _close_event_body(t), "/app?tab=trades")
+                _push_doorbell()
+    # In-trade monitoring runs AFTER settle, so it never narrates a trade that
+    # this same cycle just closed.
+    note = trade_watch(seen)
+    if note:
+        for c in _desk_chats(allow):
+            tg.send(c, note, menu_reply_kb(c))
+
+
+def _refresh_plans_quiet(tg: Telegram, allow: set[str], seen: dict,
+                         fired: dict | None) -> None:
+    """Keep the armed scenarios current, and say only what changed.
+
+    Runs AFTER `plans_watch` and after the trade it may have taken, so a plan
+    that just fired is never re-pointed out from under the trade it produced.
+    `spent` is the latch map plans_watch already keeps: a plan whose trigger has
+    not been detected yet is not touched, because moving it would steal the event
+    it was armed for.
+    """
+    with suppress(Exception):
+        spent = set((seen.get("plans") or {}).keys())
+        just = {fired["plan"]["id"]} if fired else set()
+        moved = refresh_plans(spent=spent, skip=just)
+        if moved:
+            live = fired["live"] if fired else (read_market().get("live") or 0)
+            for c in _desk_chats(allow):
+                tg.send(c, _refresh_msg(moved, live))
+        # The desk's OWN scenarios. Runs AFTER refresh_plans so a plan it just
+        # moved is not regenerated in the same cycle, and after `plans_watch` so
+        # a plan that just fired is never replaced out from under its trade.
+        # `refresh_auto_plans` returns only the NEW scenarios, so an unchanged
+        # read sends nothing -- the owner asked to speak only on change.
+        added = refresh_auto_plans()
+        if added and _auto_plans_msg_due(seen, time.time()):
+            live = read_market().get("live") or 0
+            for c in _desk_chats(allow):
+                tg.send(c, _auto_plans_msg(added, live))
+
+
 def desk_tick(tg: Telegram, allow: set[str], seen: dict) -> None:
     """One cycle: settle, announce, and maybe open. Split from the loop so it
     can be tested without a network or a live clock."""
@@ -12784,6 +13052,25 @@ def desk_tick(tg: Telegram, allow: set[str], seen: dict) -> None:
     # silent entry is worse than no entry -- the owner would hold a position he
     # was never told about.
     if alerts_are_off():
+        return
+    # PLAYBOOK-ONLY: the daily analysis is the ONE read that keeps going out,
+    # because it is the SOURCE -- section 11 of it is what arms every scenario
+    # below. Everything else the owner retired: the day's record, the open bell,
+    # the confirmed break, the level and support watches, the watch points, the
+    # gate and trend flips, the entry approach, the news and its prep/result
+    # cards, the in-trade warnings. The book itself keeps settling and its own
+    # closes still speak -- a position he holds must never go quiet on him.
+    if PLAYBOOK_ONLY:
+        maybe_daily_analysis(tg, allow)
+        # A close is a FACT about money the owner is holding, so it speaks above
+        # the kill switch -- the same ordering the full desk uses.
+        _settle_and_narrate(tg, allow, seen)
+        if desk_is_silenced():
+            return
+        fired = plans_watch(seen)
+        if fired:
+            _take_plan(tg, allow, fired)
+        _refresh_plans_quiet(tg, allow, seen, fired)
         return
     # The day's record goes out on the market's close, before the silence
     # switch: it is a fact about the day, not a trade decision, so the owner
@@ -12869,44 +13156,7 @@ def desk_tick(tg: Telegram, allow: set[str], seen: dict) -> None:
     if note:
         for c in _alert_chats(allow):
             tg.send(c, note, menu_reply_kb(c))
-    for t in all_trades():
-        st = t["status"]
-        was = seen.get(t["id"])
-        if was is None:
-            # A trade we have never seen: it predates this run (restored from
-            # the pinned journal) or was opened outside this loop. Record its
-            # status and stay SILENT -- a restart must not replay the whole book
-            # as fresh closures. A trade still OPEN at boot is recorded "open",
-            # so the close that happens AFTER boot is still announced. This is
-            # the same "first look is an observation, not an event" rule the
-            # other watches use; the old default of "open" made every restored
-            # closed trade look like it had just closed.
-            seen[t["id"]] = st
-            continue
-        if st != was:
-            seen[t["id"]] = st
-            # Every non-manual closure (the desk's own stop or target) is
-            # announced here. A MANUAL close is announced by `close_trade`
-            # itself, from whichever surface triggered it -- the chat button or
-            # the web panel -- so it is skipped here and nowhere else. The old
-            # rule skipped manual closes on the assumption that the button had
-            # already sent the card, which left a close from the page silent.
-            if st != "open" and t["result"] != "manual":
-                for c in _public_chats(allow):
-                    tg.send(c, _close_card(t))
-                # The desk's OWN stop/target close is a phone event too. The
-                # manual path rings through `announce_close`; this branch is the
-                # one that never did, so a trade that ended by itself was silent
-                # on every phone even though the audience got the card.
-                _note_event("close", f"انحسمت الصفقة #{t['id']}",
-                            _close_event_body(t), "/app?tab=trades")
-                _push_doorbell()
-    # In-trade monitoring runs AFTER settle, so it never narrates a trade that
-    # this same cycle just closed.
-    note = trade_watch(seen)
-    if note:
-        for c in _desk_chats(allow):
-            tg.send(c, note, menu_reply_kb(c))
+    _settle_and_narrate(tg, allow, seen)
     if desk_is_silenced():
         return
     # THE ARMED PLANS. The owner's own scenarios, taken as TRADES: "بياخد صفقة
@@ -12920,29 +13170,7 @@ def desk_tick(tg: Telegram, allow: set[str], seen: dict) -> None:
     fired = plans_watch(seen)
     if fired:
         _take_plan(tg, allow, fired)
-    # The scenarios keep themselves current. This runs AFTER `plans_watch` and
-    # after the trade it may have taken, so a plan that just fired is never
-    # re-pointed out from under the trade it produced. `spent` is the latch map
-    # plans_watch already keeps: a plan whose trigger has not been detected yet
-    # is not touched, because moving it would steal the event it was armed for.
-    with suppress(Exception):
-        spent = set((seen.get("plans") or {}).keys())
-        just = {fired["plan"]["id"]} if fired else set()
-        moved = refresh_plans(spent=spent, skip=just)
-        if moved:
-            live = fired["live"] if fired else (read_market().get("live") or 0)
-            for c in _desk_chats(allow):
-                tg.send(c, _refresh_msg(moved, live))
-        # The desk's OWN scenarios. Runs AFTER refresh_plans so a plan it just
-        # moved is not regenerated in the same cycle, and after `plans_watch` so
-        # a plan that just fired is never replaced out from under its trade.
-        # `refresh_auto_plans` returns only the NEW scenarios, so an unchanged
-        # read sends nothing -- the owner asked to speak only on change.
-        added = refresh_auto_plans()
-        if added and _auto_plans_msg_due(seen, time.time()):
-            live = read_market().get("live") or 0
-            for c in _desk_chats(allow):
-                tg.send(c, _auto_plans_msg(added, live))
+    _refresh_plans_quiet(tg, allow, seen, fired)
     # PLANS-ONLY: the book now closes here. Everything below is the engine
     # taking its OWN trades -- the day cap announcement, the rest clock, the
     # pullback parking, the immediate entry with its pre-trade note. The owner
@@ -13217,12 +13445,17 @@ def start_desk(tg: Telegram, stop: threading.Event | None = None,
     jobs: list[tuple[str, Callable[..., None], tuple]] = [
         ("desk", desk_loop, (tg, allow, 2, stop)),
         ("backup", backup_loop, (tg, 60, stop))]
-    if PLANS:
+    # PLAYBOOK_ONLY: one voice per event. The fast watch re-announces the SAME
+    # scenario twice (a provisional "fast" card and then the confirmed one), and
+    # AYZR's own plan push is a second opinion on top of section 11. The owner
+    # asked for one simple, professional stream, so both stand down and the
+    # confirmed-bar path in `plans_watch` is the single announcement.
+    if PLANS and not PLAYBOOK_ONLY:
         # The fast watch only exists when there is something to watch. It reads
         # the FORMING bar, so it hears a trigger in seconds instead of at the
         # frame boundary -- the owner's "بس تحقق شرط يخبرني فورا".
         jobs.append(("live_watch", live_watch_loop, (tg, allow, stop)))
-    if AYZR_PLAN_PUSH:
+    if AYZR_PLAN_PUSH and not PLAYBOOK_ONLY:
         jobs.append(("ayzr_plan", ayzr_plan_loop, (tg, stop)))
     threads: list[threading.Thread] = []
     for name, fn, args in jobs:
