@@ -27,6 +27,28 @@ PASSWORD = "test-pass-123"
 OWNER_KEY = "test-owner-key-456"
 
 
+def setUpModule():
+    """Give the whole module a throwaway journal.
+
+    `_dump_journal()` reads `data/journal.db`, which is GITIGNORED -- a clean
+    checkout has no `trades` table and `PushTest`'s backup test died with
+    "no such table: trades". The same isolation `test_engine` does at module
+    level has to happen here, because these tests import `app`, not `bot`.
+    """
+    global _DB_DIR
+    import bot
+    _DB_DIR = tempfile.mkdtemp()
+    bot.DB_PATH = pathlib.Path(_DB_DIR) / "journal.db"
+    bot._init_db()
+
+
+def tearDownModule():
+    import bot
+    root = pathlib.Path(__file__).resolve().parent.parent
+    bot.DB_PATH = root / "data" / "journal.db"
+    shutil.rmtree(_DB_DIR, ignore_errors=True)
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """A browser follows the 302 to /login; a test must see the 302 itself."""
 

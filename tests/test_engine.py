@@ -1128,6 +1128,22 @@ class WatchPointsTest(unittest.TestCase):
     """The named watch points: each carries a MEANING, fires once per approach,
     and speaks only to the owner."""
 
+    def setUp(self) -> None:
+        # `restore_journal()` refuses to run while the journal holds a trade,
+        # and this module's temp journal is SHARED between tests: a class that
+        # journaled a fake trade left the row behind and
+        # `test_a_cleared_list_stays_cleared_after_a_pinned_restore` then
+        # asserted against a restore that never happened. This class reads the
+        # journal, so it owns one.
+        self._db_dir = tempfile.mkdtemp()
+        self._old_db = bot.DB_PATH
+        bot.DB_PATH = pathlib.Path(self._db_dir) / "journal.db"
+        bot._init_db()
+
+    def tearDown(self) -> None:
+        bot.DB_PATH = self._old_db
+        shutil.rmtree(self._db_dir, ignore_errors=True)
+
     def test_reaching_a_resistance_means_a_short(self):
         with unittest.mock.patch.object(bot, "WATCH_POINTS",
                                         ((3770.0, "R"),)):
@@ -8353,6 +8369,13 @@ class _AutoStubCase(unittest.TestCase):
     _GLOBALS = ("PLANS", "read_market", "bars", "_levels", "atr",
                 "AUTO_PLANS", "AUTO_PLANS_MIN_SCORE", "save_plans",
                 "PLANS_PATH", "PLAYBOOK_ONLY", "PINNED_ON",
+                # The playbook tests stub these three as well. A leaked fake
+                # `plan`/`adx_series`/`map_analysis` outlived its class and
+                # made the later Report/WatchPoints tests read a stub tape.
+                "plan", "adx_series", "map_analysis",
+                # ...and this switch, which a playbook test turned off and
+                # never put back.
+                "PLANS_ALERT_ONLY",
                 # The pinned tests stub these two as well; without them in the
                 # snapshot a fake zone/fib pair survives into every later test
                 # in the file -- the same class of leak as the `bars` one.
@@ -9388,32 +9411,43 @@ class PlaybookSourceSwitchTest(unittest.TestCase):
         stale = self._plan("auto-break-long-3663.67", src="levels",
                            level=3663.67)
         bot.save_plans(owned + [stale])
+        saved_plans = bot.PLANS
         bot.PLANS = bot.load_plans()
-        self.assertEqual([p["id"] for p in bot.PLANS], ["A"],
-                         "the stale row survived the load")
-        bot.read_market = lambda: {"live": 3642.5,
-                                   "q": {"marketState": "open"},
-                                   "trends": {}, "atrs": {}, "rsis": {},
-                                   "gap": {}}
-        bot._levels = lambda lv: ([3663.67], [3641.42])
-        bot.plan = lambda m=None: None
-        bot.bars = lambda tf, limit=300: [{"openTime": "2026-12-15T00:00:00Z",
-                                           "open": 3642.5, "high": 3644.0,
-                                           "low": 3641.0, "close": 3642.5,
-                                           "isOpen": False, "tickVolume": 800}
-                                          for _ in range(40)]
-        bot.atr = lambda b: 16.0
-        bot.adx_series = lambda b: [18.0]
-        bot.map_analysis = lambda *a, **k: {
-            "sell": [{"direction": "short", "kind": "بيع ارتداد",
-                      "entry": 3663.67, "stop": 3672.67, "target": 3643.87,
-                      "basis": 3663.67, "basis_kind": "reject", "grade": "B",
-                      "why": ["6/6 مع الهبوط"], "conditions": ["يرفض 3,663"],
-                      "ladder": [{"level": 3643.87, "rr": 2.0}]}],
-            "buy": [], "scenarios": [], "bias": "هابط"}
-        got = bot.playbook_plans()
-        self.assertEqual([p["level"] for p in got], [3663.67],
-                         "the stale row still vetoed the playbook")
+        try:
+            self.assertEqual([p["id"] for p in bot.PLANS], ["A"],
+                             "the stale row survived the load")
+            # patch.object, not bare assignment: every one of these stubs has
+            # to come back or the next class reads a fake tape (this test was
+            # the leak that made 20+ later tests order-dependent).
+            with unittest.mock.patch.object(bot, "read_market", lambda: {
+                    "live": 3642.5, "q": {"marketState": "open"},
+                    "trends": {}, "atrs": {}, "rsis": {}, "gap": {}}), \
+                    unittest.mock.patch.object(
+                        bot, "_levels", lambda lv: ([3663.67], [3641.42])), \
+                    unittest.mock.patch.object(bot, "plan",
+                                               lambda m=None: None), \
+                    unittest.mock.patch.object(bot, "bars", lambda tf, limit=300: [
+                        {"openTime": "2026-12-15T00:00:00Z", "open": 3642.5,
+                         "high": 3644.0, "low": 3641.0, "close": 3642.5,
+                         "isOpen": False, "tickVolume": 800}
+                        for _ in range(40)]), \
+                    unittest.mock.patch.object(bot, "atr", lambda b: 16.0), \
+                    unittest.mock.patch.object(bot, "adx_series",
+                                               lambda b: [18.0]), \
+                    unittest.mock.patch.object(bot, "map_analysis", lambda *a, **k: {
+                        "sell": [{"direction": "short", "kind": "بيع ارتداد",
+                                  "entry": 3663.67, "stop": 3672.67,
+                                  "target": 3643.87, "basis": 3663.67,
+                                  "basis_kind": "reject", "grade": "B",
+                                  "why": ["6/6 مع الهبوط"],
+                                  "conditions": ["يرفض 3,663"],
+                                  "ladder": [{"level": 3643.87, "rr": 2.0}]}],
+                        "buy": [], "scenarios": [], "bias": "هابط"}):
+                got = bot.playbook_plans()
+            self.assertEqual([p["level"] for p in got], [3663.67],
+                             "the stale row still vetoed the playbook")
+        finally:
+            bot.PLANS = saved_plans
 
 
 class PinnedFourTest(_AutoStubCase):

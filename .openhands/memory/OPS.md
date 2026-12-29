@@ -198,3 +198,28 @@
   blob every boot and would undo his silence. ⚠ Telegram `getChat` needs a
   FORM body, not JSON (`400: chat_id is empty`).
 
+
+## Test isolation — the order-dependence bug (2026-12-30)
+
+- ⭐ **A test that stubs a module global with `=` instead of `patch.object` is a
+  landmine for every test that runs AFTER it, and every one of them passes when
+  run alone.** Measured: 21 of 927 red in discovery order, all green in
+  isolation. Four separate leaks, fixed in one pass:
+  - `PlaybookSourceSwitchTest` bare-assigned `read_market/_levels/plan/bars/atr/
+    adx_series/map_analysis` (→ `KeyError: '15m'` in `ReadMarketTest`);
+  - `_AutoStubCase._GLOBALS` did not list `plan`, `adx_series`, `map_analysis`,
+    `PLANS_ALERT_ONLY`, so the snapshot restore silently skipped them;
+  - `WatchPointsTest` read the SHARED module journal while `restore_journal()`
+    refuses a non-empty journal, so a class that journaled a trade made it
+    assert against a restore that never ran (class now owns a temp DB);
+  - `tests/test_gate.py` had NO module isolation → `_dump_journal()` hit the
+    real gitignored `data/journal.db` ("no such table: trades"); it now has
+    `setUpModule/tearDownModule` redirecting `bot.DB_PATH` + `_init_db()`.
+- **The diagnostic that works** (counting failures does not): run each test
+  class in ONE process and diff the identity of every callable module global
+  before/after the class; the first class with a non-empty diff is the leak.
+  `/tmp/bq/leak2.py` is the throwaway version of it.
+- **A snapshot list is the part that drifts**, not the restore code — when you
+  add a stub to a test, add the name to `_GLOBALS` (or use `patch.object`).
+- Baselines re-measured this day: **927 tests**, ruff `bot.py` 44, ruff
+  `tests/test_engine.py`+`test_gate.py` 11, mypy 3. `AGENTS.md` corrected.
