@@ -11,7 +11,25 @@ hosts it (`app.py`). The live bot is **@Ayzr1324_bot**.
 Project memory lives in **`/workspace/project/.openhands/memory/`** — that is
 the copy OpenHands injects at session start. It is the source of truth.
 
-A **sanitized mirror** of it is committed here under `.openhands/memory/` so a
+**Read `MEMORY.md` first; it is only an index.** The detail lives in five topic
+files, split by area so the injected index stays small enough not to be
+truncated:
+
+| File | Contents |
+|---|---|
+| `MEMORY.md` | index: the owner's hard rules, the top-10 lessons, last market state, env quirks |
+| `OWNER.md` | the approved analysis format, owner preferences, dated market state, paid-for lessons |
+| `ENGINE.md` | decision logic, pinned/armed plans, ladder, sizing, the general lesson ledger |
+| `TELEGRAM.md` | the bot, notifications, cards, recipients |
+| `WEB.md` | the map, panel, gate, charts |
+| `OPS.md` | Render, security, archives, test isolation |
+| `YYYY-MM-DD.md` | the day's detailed log |
+
+Add new detail to the **topic file**, not to `MEMORY.md`; only promote something
+to the index when it changes how every future session must behave (a hard rule,
+a top-10 lesson, or the current market state). Keep the index under ~6000 bytes.
+
+A **sanitized mirror** of it is committed here under `.openhands/memory/`, so a
 workspace reset cannot lose it. The repos are **PUBLIC**, so the mirror must
 never contain a secret value or a personal email.
 
