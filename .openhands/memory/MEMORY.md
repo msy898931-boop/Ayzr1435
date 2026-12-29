@@ -1666,3 +1666,52 @@ Detail for all of these lives in `MARKETDESK.md`; the daily log is `2026-11-02.m
   leaf "📊 شارتات السوق". Labels scale 2 + `_stack_labels` de-collision; bands
   draw BEFORE candles or they hide the tape. 859 tests, baselines kept.
 
+
+## MarketDesk — مكتب التداول: تفضيلات المالك وحالة السوق (2026-12-28)
+
+- ⭐ **المالك يريد الردود بالعربية السورية فقط، بلا ذكر أي تفاصيل داخلية**
+  (أسماء ملفات، دوال، متغيرات، روابط، معرّفات خدمات) في الردود الموجهة له.
+  التحليل نفسه من السوق مباشرة: `bot.quote()` و`bot.bars(tf,n)` من وحدة
+  `bot`، والفريمات المدعومة 5m/15m/30m/1h/4h/1d (لا يوجد 1w).
+- ⭐ **"بطاقة" تعني ٦ أرقام فقط** (سعر، دخول، وقف، هدف، شرط، مشغّل) —
+  المالك طلبها صراحةً بعد أن استهلكت الردود الطويلة رصيده (كان يصل $5).
+  ⚠️ الردود الطويلة + سحب البيانات المتكرر لكل رسالة هي أكبر بند استهلاك.
+  القاعدة: بطاقة افتراضياً، والتفصيل فقط عند الطلب الصريح.
+- **حالة السوق 2026-12-28 (١١ ساعة من المراقبة):**
+  المدى اليومي ٦١.٩ من متوسط ٦٢.٥ = ٩٩٪ مستهلك (السوق مات مساءً).
+  منطقة القيمة (٧٠٪ من حجم كانون الأول) كانت ٣٥٩٠–٣٦٨٠ و**انكسرت من تحت**.
+  القيعان: ٣٦٠٦.٧٠ ← ٣٦٢٢.٣٢ ← ٣٥٨٥.١٦ ← ٣٥٨١.٥٨. القمم نازلة ٩ مرات.
+  **أرضية مزدوجة ٣٥٦٧.٨٨/٣٥٦٨.٠١ عمرها ٦ أيام = كل قرار الأسبوع يدور حولها.**
+  مثلث هابط ارتفاعه ٩٥ نقطة بينحلّ ~٣٠/١٢–١/١ (هدف ٣٤٧٣ تحت / ٣٧٥٧ فوق).
+  المدى الأسبوعي ٣٠٪ فقط مستهلك — إذاً في ~١٤٠ نقطة حركة قادمة هالأسبوع.
+- ⚠️ **درس دفع ثمنه:** البيع عند كسر ٣٥٨٥.١٦ (١٣ نقطة فوق أرضية مزدوجة)
+  انضرب وقفه (‎−١٠$). القاعدة: لا تبيع كسراً قريباً من قاع مزدوج قوي.
+- **الصفقة القائمة:** شراء ٣٥٦٨–٣٥٧٤ · وقف ٣٥٦١.٥ · أهداف ٣٥٨١.٥٨ /
+  ٣٥٩٠.٠٩ / ٣٦٠٥.٢٣ · بشرط شمعة صاعدة بعد لمس الأرضية.
+  بديل: بيع ٣٦٠٥.٢٣ · وقف ٣٦١٢.٦ · هدف ٣٥٧٠.٧٣.
+
+## MarketDesk — 2026-12-29: the floor broke, and what it taught
+
+- ⭐⭐ **The 6-day double bottom 3567.88/3568.01 BROKE.** Day 3624.07→3537.46 =
+  **86.61 pts (1.41x ADR)**. The 6-week range compression released in ONE day
+  (weekly 61.9 → 106). Value-area floor 3590.09, cluster 3570.73 also gone.
+- ⭐ **Compression predicts MAGNITUDE, never DIRECTION.** I said "150 points
+  owed" for two days — right on size, wrong on side. Never attach a bias to it.
+- ⭐ **An old floor ages into resistance, not into strength.** "It held 6 days
+  so it is hard to break" is backwards: every buyer there is underwater, so the
+  level is a stack of stops. A broken 6-day floor is the BEST sell zone after.
+- **Template that made 4.22R** (the only big win of the week): sell ON a level
+  that rejected repeatedly (3618.50 = 61.8% refused 4x, wicks growing
+  2.37→4.17→5.76→6.15, 3-peak RSI divergence 65.2→63.3→60.9), take 60% at
+  1.5-2R, stop to entry, let 40% run. Owner banked +14.44 then +13.00.
+- **Scoreboard (honest):** −7.37 (sell 3605.23, stopped) · **+27.44** (sell
+  3618.50) · −5.00 (owner's own buy 3585, stop 3580 — small stop, clean loss).
+  Net **+15.07**. One 4.22R winner paid for both losers.
+- ⚠️ **Saying "not from here" is a position.** Owner asked to buy the 13:38
+  free-fall; I refused (zero bullish 1m closes, 10 red in a row). It fell
+  another 48 pts. Refusals earned more than any entry that day.
+- **Wednesday setup (carry forward):** SELL 3568 (broken floor) SL 3577.50 →
+  3552.88 R1.56 · 3541 R2.81 · 3525 R4.50 · 3518.24 R5.21 · 3502.78 (Nov 20
+  low) R6.84. Invalidation: 15m close >3570.73, 1h close >3577.50.
+- **Oversold at the close:** 30m RSI 19.8 · 1h 20.7 · 15m 20.7. Volume vacuum
+  3530-3540 holds 1.2% of the day → a break of 3537.46 travels fast to ~3525.
