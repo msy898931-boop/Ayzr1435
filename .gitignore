@@ -19,6 +19,5 @@ backtest/duka_2026.json
 backtest/duka_2026_min.json
 backtest/yahoo_*.json
 
-# Self-test artifacts (charts are rendered per run, the dossier is generated)
+# Self-test artifacts (charts are re-rendered on every run)
 charts/
-DOSSIER-AR.md
