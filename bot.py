@@ -88,6 +88,12 @@ SEATS_PATH = DATA / "seats.json"
 SEAT_CAP = int(os.environ.get("DESK_SEAT_CAP", "50") or "50")
 # The owner's last daily-log date. Persisted so a restart cannot resend a day.
 DAILY_PATH = DATA / "daily.json"
+# When the heartbeat card last went out. Its OWN file, deliberately: the backup
+# loop uploads and re-pins a document whenever daily.json's mtime moves, so
+# parking this stamp there would put a journal backup in the owner's chat every
+# two hours. The cost of a separate file is one extra card after a restart on a
+# host with no disk (Render) -- a card he asked for, not a document he did not.
+CARD_PING_PATH = DATA / "card_ping.json"
 
 # The ads the owner runs on the app. A list of {id, text, url, image, active,
 # added_at}. Kept on disk AND carried in the pinned backup, for the same reason
@@ -13969,6 +13975,23 @@ def _ayzr_plan_due(elapsed_s: float, moved: float, atr: float | None) -> bool:
     return moved >= AYZR_PLAN_MOVE_ATR * atr
 
 
+def _card_ping_stamp() -> float:
+    """When the last heartbeat went out, 0.0 when there is no record."""
+    try:
+        return float(json.loads(CARD_PING_PATH.read_text()).get("at") or 0.0)
+    except (OSError, ValueError, TypeError):
+        return 0.0
+
+
+def _card_ping_mark(at: float) -> None:
+    """Remember the send. A write that fails only costs a repeated card."""
+    try:
+        CARD_PING_PATH.parent.mkdir(parents=True, exist_ok=True)
+        CARD_PING_PATH.write_text(json.dumps({"at": at}))
+    except OSError:
+        pass
+
+
 def _card_ping_due(elapsed_s: float) -> bool:
     """Is the heartbeat card due? Pure, so a test pins it with no sleep.
 
@@ -13992,17 +14015,20 @@ def card_ping_loop(tg: Telegram, stop: threading.Event | None = None) -> None:
     """
     if not CARD_PING_ON:
         return
-    sent_at = time.monotonic()
-    booted = False
+    # The clock is WALL time and it lives on disk, so a restart inside the
+    # window (a crash, a redeploy) does not repeat a card the owner already got.
+    last = _card_ping_stamp()
+    booted = last > 0 and not _card_ping_due(time.time() - last)
     while not (stop and stop.is_set()):
         try:
             if not alerts_are_off() and (
-                    not booted or _card_ping_due(time.monotonic() - sent_at)):
+                    not booted or _card_ping_due(time.time() - last)):
                 text = card_ping()          # "" while the market is shut
                 if text:
                     for c in _alert_chats(load_allow()):
                         tg.send(c, text, menu_reply_kb(c))
-                sent_at = time.monotonic()
+                last = time.time()
+                _card_ping_mark(last)
                 booted = True
         except Exception as exc:  # noqa: BLE001 - one bad tick must not kill it
             print("card_ping_loop:", exc, flush=True)

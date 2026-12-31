@@ -115,6 +115,9 @@ class CardPingContentTest(unittest.TestCase):
 class CardPingLoopTest(unittest.TestCase):
     """The loop: one card at boot, then only when the window has passed."""
 
+    def setUp(self):
+        self.state: dict = {}
+
     def _run(self, seconds: float, window_min: int) -> FakeTg:
         tg = FakeTg()
         stop = threading.Event()
@@ -125,6 +128,10 @@ class CardPingLoopTest(unittest.TestCase):
                                            lambda: False), \
                 unittest.mock.patch.object(bot, "card_ping",
                                            lambda: "🕐 card"), \
+                unittest.mock.patch.object(bot, "_card_ping_stamp",
+                                           lambda: float(self.state.get("at", 0))), \
+                unittest.mock.patch.object(bot, "_card_ping_mark",
+                                           lambda at: self.state.update({"at": at})), \
                 unittest.mock.patch.object(bot, "load_allow", lambda: set()), \
                 unittest.mock.patch.object(bot, "_alert_chats",
                                            lambda allow: ["111"]), \
@@ -142,6 +149,14 @@ class CardPingLoopTest(unittest.TestCase):
 
     def test_a_zero_window_beats_every_step(self):
         self.assertGreaterEqual(len(self._run(0.15, 0).sent), 2)
+
+    def test_a_restart_inside_the_window_does_not_repeat_the_card(self):
+        self.state["at"] = time.time() - 60                # one minute ago
+        self.assertEqual(len(self._run(0.15, 120).sent), 0)
+
+    def test_a_stale_stamp_sends_at_boot(self):
+        self.state["at"] = time.time() - 121 * 60
+        self.assertEqual(len(self._run(0.15, 120).sent), 1)
 
     def test_it_goes_to_the_alert_chats_only(self):
         tg = self._run(0.1, 120)

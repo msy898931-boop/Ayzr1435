@@ -57,7 +57,7 @@ curl -s https://marketdesk-1o4g.onrender.com/health
 The checks that exist, and that must stay green:
 
 ```bash
-python3 -m unittest discover -s tests    # 938 tests, offline, no network
+python3 -m unittest discover -s tests    # 940 tests, offline, no network
 python3 -m py_compile bot.py             # syntax
 python3 bot.py --selftest                # token, quote, every frame, every card (needs network)
 python3 -m ruff check bot.py             # baseline: 44 findings, no new ones
