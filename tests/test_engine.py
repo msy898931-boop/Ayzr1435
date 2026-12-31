@@ -757,20 +757,24 @@ class EntryPointTest(unittest.TestCase):
         import threading
         started = []
         saved = (bot.desk_loop, bot.backup_loop, bot.ayzr_plan_loop,
-                 bot.AYZR_PLAN_PUSH, bot._DESK_TG)
+                 bot.card_ping_loop, bot.AYZR_PLAN_PUSH, bot._DESK_TG)
         bot.desk_loop = lambda *a, **k: started.append("desk")
         bot.backup_loop = lambda *a, **k: started.append("backup")
         bot.ayzr_plan_loop = lambda *a, **k: started.append("ayzr_plan")
+        bot.card_ping_loop = lambda *a, **k: started.append("card_ping")
         bot.AYZR_PLAN_PUSH = False
         try:
             threads = bot.start_desk("FAKE", threading.Event())
             names = sorted(t.name for t in threads)
         finally:
             (bot.desk_loop, bot.backup_loop, bot.ayzr_plan_loop,
-             bot.AYZR_PLAN_PUSH, bot._DESK_TG) = saved
+             bot.card_ping_loop, bot.AYZR_PLAN_PUSH, bot._DESK_TG) = saved
         # The recurring plan/strategy push is OFF by default (the owner asked
-        # for it to stop), so the desk starts without it.
-        self.assertEqual(sorted(started), ["backup", "desk"])
+        # for it to stop), so the desk starts without it. The HEARTBEAT card is
+        # the one the owner asked FOR ("بطاقة كل ساعتين"), so it is on by
+        # default -- a card every two hours is not the same thing as a plan push
+        # on every price move.
+        self.assertEqual(sorted(started), ["backup", "card_ping", "desk"])
         self.assertNotIn("poller", names)
         self.assertNotIn("ayzr_plan", names)
 
@@ -781,10 +785,11 @@ class EntryPointTest(unittest.TestCase):
         import threading
         started = []
         saved = (bot.desk_loop, bot.backup_loop, bot.ayzr_plan_loop,
-                 bot.AYZR_PLAN_PUSH, bot._DESK_TG)
+                 bot.card_ping_loop, bot.AYZR_PLAN_PUSH, bot._DESK_TG)
         bot.desk_loop = lambda *a, **k: started.append("desk")
         bot.backup_loop = lambda *a, **k: started.append("backup")
         bot.ayzr_plan_loop = lambda *a, **k: started.append("ayzr_plan")
+        bot.card_ping_loop = lambda *a, **k: started.append("card_ping")
         bot.AYZR_PLAN_PUSH = True
         # PLAYBOOK_ONLY stands the push down; this test is about the WIRING, so
         # it runs with the switch off -- the state in which the loop exists.
@@ -796,8 +801,9 @@ class EntryPointTest(unittest.TestCase):
         finally:
             bot.PLAYBOOK_ONLY, bot.PINNED_ON = saved_pb
             (bot.desk_loop, bot.backup_loop, bot.ayzr_plan_loop,
-             bot.AYZR_PLAN_PUSH, bot._DESK_TG) = saved
-        self.assertEqual(sorted(started), ["ayzr_plan", "backup", "desk"])
+             bot.card_ping_loop, bot.AYZR_PLAN_PUSH, bot._DESK_TG) = saved
+        self.assertEqual(sorted(started),
+                         ["ayzr_plan", "backup", "card_ping", "desk"])
 
 
 class RestoredAudienceTest(unittest.TestCase):
@@ -9185,12 +9191,13 @@ class PlaybookOnlyStreamsTest(unittest.TestCase):
         import threading
         started = []
         saved = (bot.desk_loop, bot.backup_loop, bot.live_watch_loop,
-                 bot.ayzr_plan_loop, bot.AYZR_PLAN_PUSH, bot.PLANS,
-                 bot._DESK_TG, bot.PLAYBOOK_ONLY, bot.PINNED_ON)
+                 bot.ayzr_plan_loop, bot.card_ping_loop, bot.AYZR_PLAN_PUSH,
+                 bot.PLANS, bot._DESK_TG, bot.PLAYBOOK_ONLY, bot.PINNED_ON)
         bot.desk_loop = lambda *a, **k: started.append("desk")
         bot.backup_loop = lambda *a, **k: started.append("backup")
         bot.live_watch_loop = lambda *a, **k: started.append("live_watch")
         bot.ayzr_plan_loop = lambda *a, **k: started.append("ayzr_plan")
+        bot.card_ping_loop = lambda *a, **k: started.append("card_ping")
         bot.AYZR_PLAN_PUSH = True
         bot.PLANS = ({"id": "x", "kind": "break", "level": 1.0,
                       "direction": "long", "targets": [], "label": "",
@@ -9201,9 +9208,10 @@ class PlaybookOnlyStreamsTest(unittest.TestCase):
             bot.start_desk("FAKE", threading.Event())
         finally:
             (bot.desk_loop, bot.backup_loop, bot.live_watch_loop,
-             bot.ayzr_plan_loop, bot.AYZR_PLAN_PUSH, bot.PLANS,
-             bot._DESK_TG, bot.PLAYBOOK_ONLY, bot.PINNED_ON) = saved
-        self.assertEqual(sorted(started), ["backup", "desk"])
+             bot.ayzr_plan_loop, bot.card_ping_loop, bot.AYZR_PLAN_PUSH,
+             bot.PLANS, bot._DESK_TG, bot.PLAYBOOK_ONLY,
+             bot.PINNED_ON) = saved
+        self.assertEqual(sorted(started), ["backup", "card_ping", "desk"])
 
 
 class PlaybookBecomesTradeTest(_AutoStubCase):

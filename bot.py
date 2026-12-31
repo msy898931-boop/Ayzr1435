@@ -1131,6 +1131,16 @@ AYZR_PLAN_MOVE_ATR = float(os.environ.get("DESK_AYZR_PLAN_MOVE_ATR", "0.5") or "
 # The tick the loop wakes on: it reads the cheap quote each step and only pays
 # for the full tape read when a send is due. Named so a test can drive it fast.
 AYZR_PLAN_STEP_S = float(os.environ.get("DESK_AYZR_PLAN_STEP_S", "60") or "60")
+# THE HEARTBEAT CARD: the owner's six numbers, on a fixed two-hour clock
+# ("ارسل بطاقة اليوم كل ساعتين"). Fixed, not price-tied, on purpose: he asked
+# for a PULSE, and a pulse that fires when price moves is exactly the plan push
+# he retired. It speaks only while the market is open, so a weekend is silent
+# instead of two days of identical cards, and it goes to the owner alone
+# (`_alert_chats`), never to a guest. DESK_CARD_PING=0 turns it off.
+CARD_PING_ON = os.environ.get("DESK_CARD_PING", "1").strip().lower() in (
+    "1", "true", "yes", "on")
+CARD_PING_MIN = int(os.environ.get("DESK_CARD_PING_MIN", "120") or "120")
+CARD_PING_STEP_S = float(os.environ.get("DESK_CARD_PING_STEP_S", "60") or "60")
 # The owner's clock: hours to add to UTC when a time is shown (Syria = 3, and
 # Syria has had no DST since 2022, so a fixed offset is exact). Set
 # DESK_TZ_OFFSET=0 to show GMT.
@@ -7052,6 +7062,60 @@ def card_recommend() -> str:
             f"({CONFIRM_FRAMES}/6 مطلوبة).\n"
             f"ميل القراءة: {mark} <b>{lean}</b>\n\n"
             "<i>ما بعطي إشارة لما السوق محتار.</i>")
+
+
+def card_ping() -> str:
+    """The heartbeat card: the owner's SIX numbers and nothing else.
+
+    He asked for "بطاقة اليوم كل ساعتين" -- a fixed-clock pulse, not a new
+    opinion. It formats the SAME `_verdict()` dict every other card reads, so
+    the pulse can never contradict the card behind a button in the same minute.
+    Returns "" when the market is shut: a card on a dead price is not a card.
+    """
+    m = read_market()
+    v = _verdict(m)
+    if v["state"] == "closed":
+        return ""
+    now = datetime.now(timezone(timedelta(hours=TZ_OFFSET_H)))
+    rows = [("💰 السعر", num(m["live"]))]
+    if v["state"] == "hold":
+        t = v["trade"]
+        d = 1 if t["direction"] == "long" else -1
+        room = abs(float(t["entry"]) - float(t["stop"])) or 1.0
+        r_now = (m["live"] - float(t["entry"])) * d / room
+        rows += [("🎯 الدخول", num(t["entry"])),
+                 ("🛑 الوقف", num(t["stop"])),
+                 ("🏁 الهدف", num(t["target"])),
+                 ("✅ الشرط", "خلّيها تشتغل — لا تفتح ثانية بنفس الاتجاه"),
+                 ("⚙️ المشغّل", f"صفقة #{t['id']} · {r_now:+.2f}R")]
+    elif v["state"] == "enter":
+        p = v["plan"]
+        ladder = p.get("ladder") or []
+        side = "شراء" if p["direction"] == "long" else "بيع"
+        tgt = ladder[0]["level"] if ladder else p["target"]
+        agree = max(p.get("up", 0), p.get("dn", 0))
+        rr = f"R:R {p['rr']:.2f} · مخاطرة ${p['risk_usd']:.0f}"
+        rows += [("🎯 الدخول", num(p["entry"])),
+                 ("🛑 الوقف", num(p["stop"])),
+                 ("🏁 الهدف", num(tgt)),
+                 ("✅ الشرط", f"{side} — {agree}/{len(FRAMES)} فريم معك"),
+                 ("⚙️ المشغّل", rr)]
+    else:
+        wall = v.get("wall")
+        if wall:
+            want = "بيع" if v.get("direction") == "short" else "شراء"
+            cond = f"يلمس {num(wall)} ويقفل 1س {want}"
+        elif v.get("reason") == "no_setup":
+            cond = v.get("detail") or "ما في أساس للدخول"
+        else:
+            cond = "استنى — السعر لسا ما وصل زناد الدخول"
+        lean = f"ميل {v.get('mark', '')} {v.get('lean', '')}"
+        tally = f"{v.get('up', 0)}ص/{v.get('dn', 0)}هـ"
+        rows += [("🎯 الدخول", "—"), ("🛑 الوقف", "—"), ("🏁 الهدف", "—"),
+                 ("✅ الشرط", cond),
+                 ("⚙️ المشغّل", f"{lean} · {tally}")]
+    body = "\n".join(f"{k} <b>{val}</b>" for k, val in rows)
+    return f"🕐 <b>بطاقة الذهب</b> · {now:%H:%M} {TZ_LABEL}\n{body}"
 
 
 # ========================================================================
@@ -13905,6 +13969,48 @@ def _ayzr_plan_due(elapsed_s: float, moved: float, atr: float | None) -> bool:
     return moved >= AYZR_PLAN_MOVE_ATR * atr
 
 
+def _card_ping_due(elapsed_s: float) -> bool:
+    """Is the heartbeat card due? Pure, so a test pins it with no sleep.
+
+    A FIXED clock, deliberately: the owner asked for "بطاقة كل ساعتين", and the
+    price-tied cadence he retired (`_ayzr_plan_due`) is the thing that used to
+    nag him every time the tape twitched. One rule, one line, no drift.
+    """
+    return elapsed_s >= CARD_PING_MIN * 60
+
+
+def card_ping_loop(tg: Telegram, stop: threading.Event | None = None) -> None:
+    """Send the heartbeat card every CARD_PING_MIN minutes, market open only.
+
+    The first card goes out at boot -- that is also the deploy check: if a
+    deploy reached the service, the owner sees a card within a minute. While the
+    master switch is off nothing is sent and the clock is NOT reset, so he gets
+    a fresh card right after he re-enables alerts instead of waiting a window.
+
+    A closed market resets the clock and stays silent: a weekend would otherwise
+    be two days of identical cards with a dead price in them.
+    """
+    if not CARD_PING_ON:
+        return
+    sent_at = time.monotonic()
+    booted = False
+    while not (stop and stop.is_set()):
+        try:
+            if not alerts_are_off() and (
+                    not booted or _card_ping_due(time.monotonic() - sent_at)):
+                text = card_ping()          # "" while the market is shut
+                if text:
+                    for c in _alert_chats(load_allow()):
+                        tg.send(c, text, menu_reply_kb(c))
+                sent_at = time.monotonic()
+                booted = True
+        except Exception as exc:  # noqa: BLE001 - one bad tick must not kill it
+            print("card_ping_loop:", exc, flush=True)
+        deadline = time.monotonic() + max(0.0, CARD_PING_STEP_S)
+        while not (stop and stop.is_set()) and time.monotonic() < deadline:
+            time.sleep(min(1.0, CARD_PING_STEP_S))
+
+
 def ayzr_plan_loop(tg: Telegram, stop: threading.Event | None = None) -> None:
     """Push AYZR's plan on its own, on a PRICE-tied cadence.
 
@@ -14041,6 +14147,12 @@ def start_desk(tg: Telegram, stop: threading.Event | None = None,
     jobs: list[tuple[str, Callable[..., None], tuple]] = [
         ("desk", desk_loop, (tg, allow, 2, stop)),
         ("backup", backup_loop, (tg, 60, stop))]
+    # The heartbeat card. Its own thread because its rule is a clock, not an
+    # event: no watch in `desk_tick` can express "every two hours whatever the
+    # tape does". Listed HERE, the one place the desk's threads live, so every
+    # entry point (Render, a VPS, Fly) gets it.
+    if CARD_PING_ON:
+        jobs.append(("card_ping", card_ping_loop, (tg, stop)))
     # PLAYBOOK_ONLY: one voice per event. The fast watch re-announces the SAME
     # scenario twice (a provisional "fast" card and then the confirmed one), and
     # AYZR's own plan push is a second opinion on top of section 11. The owner
@@ -14085,6 +14197,7 @@ def selftest() -> int:
     print("== frames ==", {tf: len(bars(tf, 50)) for tf in FRAMES})
     print("== analysis ==", card_analysis()[:120].replace("\n", " "))
     print("== recommend ==", card_recommend()[:120].replace("\n", " "))
+    print("== ping ==", (card_ping() or "silent (market closed)")[:120].replace("\n", " "))
     print("== levels ==", card_levels()[:120].replace("\n", " "))
     print("== map ==", card_map()[:120].replace("\n", " "))
     print("== report ==", card_report()[:120].replace("\n", " "))
