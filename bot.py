@@ -14025,8 +14025,12 @@ def card_ping_loop(tg: Telegram, stop: threading.Event | None = None) -> None:
                     not booted or _card_ping_due(time.time() - last)):
                 text = card_ping()          # "" while the market is shut
                 if text:
-                    for c in _alert_chats(load_allow()):
-                        tg.send(c, text, menu_reply_kb(c))
+                    chats = _alert_chats(load_allow())
+                    ok = sum(1 for c in chats
+                             if tg.send(c, text, menu_reply_kb(c)))
+                    # One line per card (every two hours): the only way to tell
+                    # a delivered card from a card that died on a dead token.
+                    print(f"card_ping: {ok}/{len(chats)} sent", flush=True)
                 last = time.time()
                 _card_ping_mark(last)
                 booted = True
