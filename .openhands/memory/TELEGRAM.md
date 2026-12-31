@@ -285,3 +285,18 @@ Never echo secrets (`GROQ_API_KEY`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`).
   was visible to friends. Fixed with `button[hidden]{display:none}` + `dropMine()`
   removing the section, button and poll on a 401.
 
+
+## البطاقة كل ساعتين (2026-12-31، `66af345`)
+
+- ⭐ **طلب المالك «ارسل بطاقة اليوم كل ساعتين» = ساعة، مو إشارة.** الطلب صريح:
+  نبض ثابت كل ساعتين. لا تحوّله لجدول مربوط بالسعر (`_ayzr_plan_due` كان كذلك
+  وألغاه المالك 11-17 لأنه ناغ).
+- `card_ping()` = **ستة حقول بالضبط** (السعر · الدخول · الوقف · الهدف · الشرط ·
+  المشغّل) مبنيّة من `_verdict()` نفسه اللي بيقرأه `card_recommend` — فما في
+  بطاقة تناقض بطاقة. ترجع `""` لما السوق مسكّر (ما في بطاقة على سعر ميت).
+- `card_ping_loop()`: أول بطاقة عند الإقلاع (وهي فحص النشر)، بعدها كل
+  `CARD_PING_MIN`=120 دقيقة، للـ`_alert_chats` (المالك فقط)، وبتوقف لما
+  `alerts_are_off()`. `DESK_CARD_PING=0` يطفيها، `DESK_CARD_PING_MIN` يغيّر النافذة.
+- ⚠ أي thread جديد لازم ينضاف بـ`start_desk()` **و**بتستات `start_desk` الثلاثة
+  (كل واحدة بتعمل stub لكل loop وبتقارن اللائحة حرفياً) — وإلا الـloop بيشتغل
+  فعلياً داخل الاختبارات على `tg="FAKE"`.
